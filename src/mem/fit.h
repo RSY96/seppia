@@ -4,6 +4,7 @@
 #include "seppia/function_ref.h"
 #include "seppia/mem.h"
 
+#include <algorithm>
 #include <array>
 #include <compare>
 #include <cstddef>
@@ -28,6 +29,13 @@ struct CacheLayer {
     int floor_slots = 0;
     int max_slots = 0;
     uint32_t weight = 1;
+    int restore_target_slots = -1;
+
+    constexpr int effective_restore_target() const noexcept {
+        return restore_target_slots >= 0
+                   ? std::clamp(restore_target_slots, floor_slots, max_slots)
+                   : max_slots;
+    }
 };
 
 class CacheSchedule {
