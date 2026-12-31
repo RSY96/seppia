@@ -277,8 +277,6 @@ inline Policy resolve_loaded_policy(const Policy& base, std::size_t num_layers,
     Policy p = base;
     p.wproj.resize(num_layers);
     p.wo.resize(num_layers);
-    p.w13_expert.resize(num_layers);
-    p.w2_expert.resize(num_layers);
     std::vector<ResolvedLayerFormats> layers(num_layers);
     std::optional<QuantFormat> first_dense;
     std::optional<QuantFormat> first_w13;
@@ -287,19 +285,26 @@ inline Policy resolve_loaded_policy(const Policy& base, std::size_t num_layers,
         layers[i] = layer_formats(i);
         if (!first_dense && layers[i].wproj) first_dense = layers[i].wproj;
         if (!first_dense && layers[i].wo) first_dense = layers[i].wo;
-        if (!first_w13 && layers[i].w13) {
-            first_w13 = layers[i].w13;
-            first_w2 = layers[i].w2;
-        }
+        if (!first_w13 && layers[i].w13) first_w13 = layers[i].w13;
+        if (!first_w2 && layers[i].w2) first_w2 = layers[i].w2;
     }
     const QuantFormat dense_def = first_dense.value_or(QuantFormat::bf16);
-    const QuantFormat w13_def = first_w13.value_or(QuantFormat::bf16);
-    const QuantFormat w2_def = first_w2.value_or(w13_def);
     for (std::size_t i = 0; i < num_layers; ++i) {
         p.wproj[i] = layers[i].wproj.value_or(dense_def);
         p.wo[i] = layers[i].wo.value_or(dense_def);
-        p.w13_expert[i] = layers[i].w13.value_or(w13_def);
-        p.w2_expert[i] = layers[i].w2.value_or(w2_def);
+    }
+    if (first_w13 || first_w2) {
+        p.w13_expert.resize(num_layers);
+        p.w2_expert.resize(num_layers);
+        const QuantFormat w13_def = first_w13.value_or(*first_w2);
+        const QuantFormat w2_def = first_w2.value_or(w13_def);
+        for (std::size_t i = 0; i < num_layers; ++i) {
+            p.w13_expert[i] = layers[i].w13.value_or(w13_def);
+            p.w2_expert[i] = layers[i].w2.value_or(w2_def);
+        }
+    } else {
+        p.w13_expert.clear();
+        p.w2_expert.clear();
     }
     p.embed = embed;
     p.head = head;

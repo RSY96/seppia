@@ -1,6 +1,8 @@
 #include "contract_runtime.h"
+#include "gpu_profiles.h"
 #include "models/common/model.h"
 #include "qwen4_chat_fixture.h"
+#include "seppia/mem.h"
 #include "serve/http.h"
 #include "serve/metrics.h"
 #include "serve/history.h"
@@ -274,6 +276,50 @@ void test_f4d_history_uaf_and_multi_server_log_sink_registry() {
     }
 }
 
+void test_status_json_dense_vs_moe_precision() {
+    ModelConfig dense_cfg{};
+    dense_cfg.num_layers = 52;
+    dense_cfg.experts = 0;
+
+    const ModelConfig moe_cfg = ModelConfig::qwen4_35b_a3b();
+    serve::telemetry::Snapshot tel{};
+
+    for (const test::GpuProfile& gp : test::make_gpu_profiles()) {
+        mem::Profile dense_prof = mem::pick(gp.facts, mem::Preset::auto_pick, {}, dense_cfg);
+        SEPPIA_TEST_CHECK(!dense_prof.precision.is_moe);
+        dense_prof.precision.dense = weights::QuantFormat::q5_k;
+        dense_prof.precision.w13_expert = weights::QuantFormat::nvfp4;
+        dense_prof.precision.w2_expert = weights::QuantFormat::nvfp4;
+
+        LiveStats st{};
+        st.model_id = "dense-model";
+        st.kv_format = dense_prof.precision.kv;
+        st.precision_name = mem::describe(dense_prof.precision);
+        st.dense_summary = "L0-51:q5_k,head:q6_k,embed:q5_k";
+
+        const Json dense_json = serve::stats_json(st, engine::SchedulerStats{}, &tel);
+        const std::string dense_prec = dense_json.at("precision").get<std::string>();
+        SEPPIA_TEST_CHECK(dense_prec.find("dense=q5_k") != std::string::npos);
+        SEPPIA_TEST_CHECK(dense_prec.find("expert=") == std::string::npos);
+        SEPPIA_TEST_CHECK(dense_prec.find("[sm120a]") == std::string::npos);
+
+        mem::Profile moe_prof = mem::pick(gp.facts, mem::Preset::auto_pick, {}, moe_cfg);
+        SEPPIA_TEST_CHECK(moe_prof.precision.is_moe);
+        moe_prof.precision.w13_expert = weights::QuantFormat::q4_k;
+        moe_prof.precision.w2_expert = weights::QuantFormat::q6_k;
+
+        st.model_id = "qwen4-35b-a3b";
+        st.kv_format = moe_prof.precision.kv;
+        st.precision_name = mem::describe(moe_prof.precision);
+
+        const Json moe_json = serve::stats_json(st, engine::SchedulerStats{}, &tel);
+        const std::string moe_prec = moe_json.at("precision").get<std::string>();
+        SEPPIA_TEST_CHECK(moe_prec.find("expert=q4_k/q6_k") != std::string::npos);
+        SEPPIA_TEST_EQ(moe_prec.find("[sm120a]") != std::string::npos,
+                       gp.facts.has_block_scaled_mma);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -283,5 +329,6 @@ int main() {
         test_stats_history_ring_and_histograms();
         test_public_hud_and_history_endpoints();
         test_f4d_history_uaf_and_multi_server_log_sink_registry();
+        test_status_json_dense_vs_moe_precision();
     });
 }

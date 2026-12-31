@@ -2,6 +2,8 @@
 #include "cli/hud.h"
 #include "cli/sfumato_ui.h"
 #include "core/log.h"
+#include "gpu_profiles.h"
+#include "seppia/mem.h"
 #include "seppia/spec.h"
 #include "test_support.h"
 
@@ -460,6 +462,46 @@ void test_localized_hud_labels() {
     SEPPIA_TEST_CHECK(fr_out.find("inactif") != std::string::npos || fr_out.find("attente") != std::string::npos);
 }
 
+void test_ctx_line_dense_vs_moe_matrix() {
+    ModelConfig dense_cfg{};
+    dense_cfg.num_layers = 52;
+    dense_cfg.experts = 0;
+
+    const ModelConfig moe_cfg = ModelConfig::qwen4_35b_a3b();
+
+    for (const test::GpuProfile& gp : test::make_gpu_profiles()) {
+        mem::Profile dense_prof = mem::pick(gp.facts, mem::Preset::auto_pick, {}, dense_cfg);
+        SEPPIA_TEST_CHECK(!dense_prof.precision.is_moe);
+        dense_prof.precision.dense = weights::QuantFormat::q5_k;
+        dense_prof.precision.w13_expert = weights::QuantFormat::nvfp4;
+        dense_prof.precision.w2_expert = weights::QuantFormat::nvfp4;
+
+        cli::HudSnapshot snap = make_state();
+        snap.stats.kv_format = dense_prof.precision.kv;
+        snap.stats.precision_name = mem::describe(dense_prof.precision);
+        for (const bool color : {false, true}) {
+            const std::string ctx = line_with(cli::format_hud(snap, color, 2, 0), "ctx");
+            SEPPIA_TEST_CHECK(ctx.find("dense=q5_k") != std::string::npos);
+            SEPPIA_TEST_CHECK(ctx.find("expert=") == std::string::npos);
+            SEPPIA_TEST_CHECK(ctx.find("[sm120a]") == std::string::npos);
+        }
+
+        mem::Profile moe_prof = mem::pick(gp.facts, mem::Preset::auto_pick, {}, moe_cfg);
+        SEPPIA_TEST_CHECK(moe_prof.precision.is_moe);
+        moe_prof.precision.w13_expert = weights::QuantFormat::q4_k;
+        moe_prof.precision.w2_expert = weights::QuantFormat::q6_k;
+
+        snap.stats.kv_format = moe_prof.precision.kv;
+        snap.stats.precision_name = mem::describe(moe_prof.precision);
+        for (const bool color : {false, true}) {
+            const std::string ctx = line_with(cli::format_hud(snap, color, 2, 0), "ctx");
+            SEPPIA_TEST_CHECK(ctx.find("expert=q4_k/q6_k") != std::string::npos);
+            SEPPIA_TEST_EQ(ctx.find("[sm120a]") != std::string::npos,
+                           gp.facts.has_block_scaled_mma);
+        }
+    }
+}
+
 }
 
 int main() {
@@ -480,5 +522,6 @@ int main() {
         test_prefill_falls_back_without_progress();
         test_events_arrive_out_of_order();
         test_localized_hud_labels();
+        test_ctx_line_dense_vs_moe_matrix();
     });
 }
