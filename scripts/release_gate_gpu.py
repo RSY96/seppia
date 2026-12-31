@@ -46,6 +46,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_nsys_budget  # noqa: E402
+import gate_contract  # noqa: E402
 import memory_growth  # noqa: E402
 import profile_mem  # noqa: E402
 import soak_test  # noqa: E402
@@ -338,17 +339,48 @@ CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
 }
 M5_QUICK_BUDGETS_GB: tuple[float, ...] = (18.0, 22.0, 23.0)
 M5_RELEASE_BUDGETS_GB: tuple[float, ...] = (16.0, 18.0, 20.0, 21.0, 22.0, 22.5, 23.0, 23.5, 24.0)
-DEFAULT_BASELINE_DIR = Path("/mnt/stash4t/seppia-bench-ledger")
+DEFAULT_BASELINE_DIR: Path | None = None
 BASELINE_VERSION_RE = re.compile(r"^v(\d+)(?:\.(\d+)(?:\.(\d+))?)?", re.IGNORECASE)
 
-CANONICAL_ARCH_FAMILIES: tuple[str, ...] = (
-    "inkling2",
-    "qwen35",
-    "qwen4",
-    "deepseek",
-    "nemochonk",
-    "muse_glimmer",
-)
+CANONICAL_ARCH_FAMILIES: tuple[str, ...] = gate_contract.parse_runtime_families()
+
+
+def resolve_baseline_dir(cli_baseline_dir: str | None = None) -> Path | None:
+    """Resolve baseline directory from explicit CLI arg or $SEPPIA_BASELINE_DIR (never hardcoded)."""
+    raw = cli_baseline_dir or os.environ.get("SEPPIA_BASELINE_DIR")
+    if not raw or not str(raw).strip():
+        return None
+    return Path(os.path.expanduser(os.path.expandvars(str(raw).strip())))
+
+
+def compute_vram_ladder_budgets(vram_gib: float, *, tier: str = "release") -> tuple[float, ...]:
+    """Derive strictly increasing M5 VRAM budget ladder rungs from actual detected GPU VRAM."""
+    if vram_gib <= 0.0:
+        return M5_QUICK_BUDGETS_GB if tier == "quick" else M5_RELEASE_BUDGETS_GB
+    if vram_gib <= 26.0:
+        base = M5_QUICK_BUDGETS_GB if tier == "quick" else M5_RELEASE_BUDGETS_GB
+        fitted = tuple(b for b in base if b <= vram_gib)
+        if len(fitted) >= 2:
+            return fitted
+        fracs = (0.75, 0.875, 0.95) if tier == "quick" else (0.65, 0.75, 0.85, 0.92, 0.96)
+    elif vram_gib <= 48.0:
+        fracs = (
+            (0.625, 0.8125, 0.9375)
+            if tier == "quick"
+            else (0.50, 0.625, 0.75, 0.8125, 0.875, 0.9375, 0.96875)
+        )
+    else:
+        fracs = (
+            (0.50, 0.75, 0.9375)
+            if tier == "quick"
+            else (0.25, 0.375, 0.50, 0.625, 0.75, 0.875, 0.9375)
+        )
+    rungs: list[float] = []
+    for frac in fracs:
+        val = min(vram_gib, round((vram_gib * frac) * 2.0) / 2.0)
+        if val > 0.0 and (not rungs or val > rungs[-1]):
+            rungs.append(val)
+    return tuple(rungs)
 
 FAMILY_MANIFEST_SLOTS: dict[str, tuple[str, str]] = {
     "inkling2": ("inkling2_q4km", "inkling2_logits_ref"),
@@ -368,7 +400,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "A2_kv_fp8_reuse",
-        "tiers": ("release",),
+        "tiers": ("pr", "release"),
         "required_slots": ("qwen36_fp8_or_nvfp4",),
         "optional_slots": ("qwen36_dflash2",),
         "description": "Qwen3.6 FP8/NVFP4 kv=fp8 64K 2-turn prefix reuse",
@@ -387,7 +419,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "A5_kv_k8v4_tq4",
-        "tiers": ("release",),
+        "tiers": ("pr", "release"),
         "required_slots": ("inkling2_q4km",),
         "description": "Inkling2-Mini kv=k8v4 & kv=tq4 32K 2-turn reuse",
     },
@@ -406,10 +438,18 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "description": "MuseGlimmer real-weights golden logits & fast-path verification",
     },
     {
+        "id": "A8_muse_glimmer_reuse",
+        "tiers": ("pr", "release"),
+        "required_slots": ("muse_glimmer_checkpoint",),
+        "optional_slots": ("muse_glimmer_dflash2",),
+        "description": "MuseGlimmer-30B throughput ratchet, 2-turn prefix reuse & plan==live parity",
+    },
+    {
         "id": "F1_tiny_fixtures_golden",
         "tiers": ("quick", "release"),
         "required_slots": (),
-        "description": "Pinned HF + local deterministic tiny 2L GGUF fixtures (all 6 canonical families) vs PyTorch FP32 goldens",
+        "optional_slots": ("inkling2_q4km", "inkling2_logits_ref"),
+        "description": "Pinned HF + local deterministic tiny 2L GGUF fixtures + live inkling2 validate across all canonical families",
     },
     {
         "id": "B1_tight_20g_qwen4",
@@ -427,7 +467,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "id": "B3_tight_12g_mistral5",
         "tiers": ("release",),
         "required_slots": ("mistral5_mxfp4", "mistral5_q4kxl"),
-        "description": "Mistral 5 95B MXFP4 (24GB hybrid, vision=off) & UD-Q4_K_XL (12GB auto, vision=off)",
+        "description": "Mistral 5 95B MXFP4 (24GB hybrid) & UD-Q4_K_XL (12GB auto)",
     },
     {
         "id": "C1_batch3_kvgrow_identity",
@@ -447,9 +487,9 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "id": "C3_batch_matrix_qwen",
         "tiers": ("pr", "release"),
         "required_slots": ("qwen4_iq4xs",),
-        "optional_slots": ("qwen36_fp8_or_nvfp4",),
+        "optional_slots": ("qwen36_fp8_or_nvfp4", "muse_glimmer_checkpoint", "inkling2_q4km"),
         "serve_identity_flags": BATCH_TORTURE_SERVE_IDENTITY_FLAGS,
-        "description": "Qwen4/Qwen3.6 plan-driven multi-C serve torture + MTP matrix",
+        "description": "Qwen4/Qwen3.6/MuseGlimmer/Inkling2 plan-driven multi-C serve torture matrix",
     },
     {
         "id": "D1_quant_lora_ctrlvec",
@@ -461,14 +501,21 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "id": "E1_mem_leak_and_quality",
         "tiers": ("quick", "release"),
         "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
-        "description": "profile_mem 0 MiB VRAM leak + validate --compare-logits (+ optional truetok/nsys)",
+        "optional_slots": ("qwen36_fp8_or_nvfp4", "mistral5_mxfp4", "muse_glimmer_checkpoint", "inkling2_q4km"),
+        "description": "profile_mem 0 MiB VRAM leak + validate --compare-logits + all-5 plan==live parity (+ optional truetok/nsys)",
     },
     {
         "id": "Z1_zero_flag_defaults",
         "tiers": ("quick", "release"),
         "required_slots": ("qwen4_iq4xs",),
-        "optional_slots": ("qwen4_dflash2",),
-        "description": "Zero tuning flags: seppia plan --json == /v1/stats parity + decode/spec/l2_hints ON + 0 fallbacks",
+        "optional_slots": (
+            "qwen4_dflash2",
+            "qwen36_fp8_or_nvfp4",
+            "mistral5_mxfp4",
+            "muse_glimmer_checkpoint",
+            "inkling2_q4km",
+        ),
+        "description": "Zero tuning flags: seppia plan --json == /v1/stats parity across all shipped models + decode/spec/l2_hints ON + 0 fallbacks",
     },
     {
         "id": "L1_long_ctx_kv_grow",
@@ -481,8 +528,14 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "id": "V1_vision_serve_matrix",
         "tiers": ("release",),
         "required_slots": ("qwen4_iq4xs",),
-        "optional_slots": ("qwen4_mmproj",),
-        "description": "Multimodal /v1/chat/completions vision serve matrix: 2-turn multi-image KV reuse + repeat determinism",
+        "optional_slots": (
+            "qwen4_mmproj",
+            "qwen36_fp8_or_nvfp4",
+            "mistral5_mxfp4",
+            "muse_glimmer_checkpoint",
+            "inkling2_q4km",
+        ),
+        "description": "Multimodal /v1/chat/completions vision serve matrix across shipped models: 2-turn multi-image KV reuse + repeat determinism",
     },
     {
         "id": "M1_auto_ctx_near_max_admit",
@@ -937,19 +990,20 @@ def _is_tiny_golden_doc(golden_path: Path, doc: dict[str, Any] | None) -> bool:
     return False
 
 
-def _read_gguf_header_dims(gguf_path: Path) -> tuple[int | None, int | None]:
-    """Read (vocab_size, block_count) from a GGUF header without loading tensor payloads."""
+def _read_gguf_header_geometry(gguf_path: Path) -> tuple[int | None, int | None, int | None]:
+    """Read (vocab_size, block_count, embedding_length) from a GGUF header without loading tensors."""
     scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     try:
         with gguf_path.open("rb") as f:
             hdr = f.read(24)
             if len(hdr) < 24 or hdr[:4] != b"GGUF":
-                return (None, None)
+                return (None, None, None)
             _ver, _n_tensors, n_kv = struct.unpack("<IQQ", hdr[4:24])
             if n_kv > 8192:
-                return (None, None)
+                return (None, None, None)
             vocab_size: int | None = None
             block_count: int | None = None
+            embedding_length: int | None = None
 
             def _read_str() -> str:
                 raw_n = f.read(8)
@@ -1010,11 +1064,82 @@ def _read_gguf_header_dims(gguf_path: Path) -> tuple[int | None, int | None]:
                     vocab_size = int(val[1])
                 elif key.endswith(".block_count") and isinstance(val, int) and val > 0:
                     block_count = int(val)
-                if vocab_size is not None and block_count is not None:
+                elif key.endswith(".embedding_length") and isinstance(val, int) and val > 0:
+                    embedding_length = int(val)
+                if vocab_size is not None and block_count is not None and embedding_length is not None:
                     break
-            return (vocab_size, block_count)
+            return (vocab_size, block_count, embedding_length)
     except (OSError, EOFError, ValueError, struct.error):
-        return (None, None)
+        return (None, None, None)
+
+
+def _read_gguf_header_dims(gguf_path: Path) -> tuple[int | None, int | None]:
+    """Read (vocab_size, block_count) from a GGUF header without loading tensor payloads."""
+    vocab_size, block_count, _emb = _read_gguf_header_geometry(gguf_path)
+    return (vocab_size, block_count)
+
+
+def detect_model_geometry(
+    model_path: Path,
+    *,
+    seppia_bin: Path | None = None,
+) -> tuple[int, int]:
+    """Derive (hidden_size, num_layers) from checkpoint config/GGUF header or seppia plan --json."""
+    hidden: int | None = None
+    layers: int | None = None
+
+    if model_path.is_dir():
+        for cfg_name in ("config.json", "params.json"):
+            cfg_p = model_path / cfg_name
+            if not cfg_p.is_file():
+                continue
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                if not isinstance(cfg, dict):
+                    continue
+                tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+                for src in (tc, cfg):
+                    if hidden is None:
+                        for hk in ("hidden_size", "dim", "d_model", "n_embd"):
+                            val = src.get(hk)
+                            if type(val) is int and val > 0:
+                                hidden = val
+                                break
+                    if layers is None:
+                        for lk in ("num_hidden_layers", "n_layers", "num_layers"):
+                            val = src.get(lk)
+                            if type(val) is int and val > 0:
+                                layers = val
+                                break
+    elif model_path.is_file() and model_path.name.lower().endswith(".gguf"):
+        _vs, nl, emb = _read_gguf_header_geometry(model_path)
+        layers = nl
+        hidden = emb
+
+    if (hidden is None or layers is None) and seppia_bin is not None:
+        with contextlib.suppress(RuntimeError):
+            plan_doc = run_seppia_plan_json(seppia_bin, model_path)
+            if layers is None:
+                tl = plan_doc.get("total_layers")
+                if type(tl) is int and tl > 0:
+                    layers = tl
+                else:
+                    shape = (plan_doc.get("layout_v1") or {}).get("shape")
+                    if isinstance(shape, dict) and isinstance(shape.get("layer_ids"), list) and shape["layer_ids"]:
+                        layers = len(shape["layer_ids"])
+            if hidden is None:
+                for hk in ("hidden_size", "embedding_length"):
+                    hv = plan_doc.get(hk)
+                    if type(hv) is int and hv > 0:
+                        hidden = hv
+                        break
+
+    if hidden is None or layers is None or hidden <= 0 or layers <= 0:
+        raise RuntimeError(
+            f"unable to derive (hidden_size, num_layers) for {model_path} "
+            f"(got hidden={hidden!r}, layers={layers!r})"
+        )
+    return hidden, layers
 
 
 def _read_checkpoint_dims(model_path: Path | None) -> dict[str, Any]:
@@ -1314,11 +1439,146 @@ def assert_zero_tuning_flags(argv: list[str]) -> list[str]:
     return bad
 
 
-def validate_plan_vs_stats_parity(
+def run_seppia_plan_json(
+    seppia_bin: Path,
+    model_path: Path,
+    extra_args: list[str] | None = None,
+    *,
+    env: dict[str, str] | None = None,
+    label: str = "",
+) -> dict[str, Any]:
+    """Run `seppia plan <model> ... --json` and fail closed on non-zero exit or invalid JSON."""
+    cmd = [str(seppia_bin), "plan", str(model_path), *(extra_args or []), "--json"]
+    run_kwargs: dict[str, Any] = {"cwd": ROOT, "capture_output": True, "text": True}
+    if env is not None:
+        run_kwargs["env"] = env
+    proc = subprocess.run(cmd, **run_kwargs)
+    prefix = f"{label}: " if label else ""
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        raise RuntimeError(
+            f"{prefix}seppia plan --json failed (rc={proc.returncode}): {(proc.stderr or '')[-400:]}"
+        )
+    try:
+        doc = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"{prefix}invalid seppia plan --json output: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise RuntimeError(f"{prefix}seppia plan --json must emit a JSON object")
+    return doc
+
+
+def _planned_vram_bytes(plan_doc: dict[str, Any], stats_doc: dict[str, Any] | None = None) -> int | None:
+    explicit = plan_doc.get("planned_vram_bytes")
+    if type(explicit) is int and explicit > 0:
+        return explicit
+    cards = plan_doc.get("cards")
+    if isinstance(cards, list) and cards and isinstance(cards[0], dict):
+        c0 = cards[0]
+        parts = [
+            c0.get(k)
+            for k in (
+                "static_weights_bytes",
+                "expert_vram_bytes",
+                "kv_initial_mapped_bytes",
+                "scratch_and_graph_bytes",
+            )
+        ]
+        vals = [p for p in parts if type(p) is int and p >= 0]
+        if vals and sum(vals) > 0:
+            total = sum(vals)
+            kv_init = c0.get("kv_initial_mapped_bytes")
+            kv_res = c0.get("kv_reserved_bytes")
+            kv_live = stats_doc.get("kv") if isinstance(stats_doc, dict) else None
+            kv_committed = kv_live.get("vmm_committed_bytes") if isinstance(kv_live, dict) else None
+            if (
+                type(kv_init) is int
+                and kv_init >= 0
+                and type(kv_committed) is int
+                and kv_committed > kv_init
+            ):
+                cap_kv = kv_res if (type(kv_res) is int and kv_res >= kv_init) else kv_committed
+                total += min(kv_committed, cap_kv) - kv_init
+            return total
+    return None
+
+
+def _live_vram_bytes(stats_doc: dict[str, Any]) -> tuple[int | None, bool]:
+    """Return (process_vram_bytes, is_exact_owned) from strictly process-scoped telemetry."""
+    gpu = stats_doc.get("gpu") if isinstance(stats_doc.get("gpu"), dict) else {}
+    for cand in (stats_doc.get("observed_owned_bytes"), gpu.get("observed_owned_bytes")):
+        if type(cand) is int and cand > 0:
+            return cand, True
+    proc_vram = gpu.get("process_vram_bytes")
+    if type(proc_vram) is int and proc_vram > 0:
+        return proc_vram, False
+    return None, False
+
+
+def _planned_moe_live_slots(plan_doc: dict[str, Any]) -> tuple[int | None, bool]:
+    """Return (planned_min_cache_live_slots, is_explicitly_dense_plan).
+
+    In seppia's runtime, `moe_cache` / `spill_moe` is instantiated ONLY for host-backed or elastic
+    MoE layers (`is_elastic == True`, `ram_slots > 0`, or `nvme_slots > 0`). Fully static-resident
+    MoE layers live directly in VRAM and legitimately report `moe_cache.live_slots == 0` and
+    `spill.min_layer_live_slots == 0`.
+    """
+    has_spilled = plan_doc.get("has_spilled_experts") is True
+    el_count = plan_doc.get("elastic_layers")
+    has_elastic = type(el_count) is int and el_count > 0
+
+    exp_layers = plan_doc.get("expert_layers")
+    if isinstance(exp_layers, list):
+        if not exp_layers:
+            return (None, True)
+        cached_slots: list[int] = []
+        any_layer_metadata = False
+        for layer in exp_layers:
+            if not isinstance(layer, dict):
+                continue
+            p_slots = layer.get("primary_vram_slots")
+            if type(p_slots) is not int or p_slots <= 0:
+                continue
+            has_meta = any(k in layer for k in ("is_elastic", "ram_slots", "nvme_slots"))
+            any_layer_metadata = any_layer_metadata or has_meta
+            is_host_backed = (
+                layer.get("is_elastic") is True
+                or (type(layer.get("ram_slots")) is int and layer["ram_slots"] > 0)
+                or (type(layer.get("nvme_slots")) is int and layer["nvme_slots"] > 0)
+            )
+            if is_host_backed or (not has_meta and (has_spilled or has_elastic)):
+                cached_slots.append(p_slots)
+        if cached_slots:
+            return (min(cached_slots), False)
+        if any_layer_metadata or not (has_spilled or has_elastic):
+            return (None, False)
+
+    shape = (plan_doc.get("layout_v1") or {}).get("shape")
+    if isinstance(shape, dict) and isinstance(shape.get("expert_slots"), list):
+        if len(shape["expert_slots"]) == 0:
+            return (None, True)
+        if has_spilled or has_elastic:
+            eslots = [s for s in shape["expert_slots"] if type(s) is int and s > 0]
+            if eslots:
+                return (min(eslots), False)
+    explicit = plan_doc.get("moe_live_slots")
+    if type(explicit) is int and explicit > 0:
+        return (explicit, False)
+    cards = plan_doc.get("cards")
+    if isinstance(cards, list) and cards and isinstance(cards[0], dict):
+        if cards[0].get("expert_slots_total") == 0:
+            return (None, True)
+    return (None, False)
+
+
+def check_plan_vs_stats_parity(
     plan_doc: dict[str, Any] | None,
     stats_doc: dict[str, Any] | None,
+    *,
+    expected_slots: int | None = None,
+    vram_tol_pct: float = 0.15,
+    vram_tol_min_bytes: int | None = None,
 ) -> list[str]:
-    """Validate contract parity between `seppia plan --json` and live `/v1/stats`."""
+    """Validate strict bidirectional contract parity between `seppia plan --json` and live `/v1/stats`."""
     if not isinstance(plan_doc, dict):
         return ["plan_json unavailable or invalid"]
     if not isinstance(stats_doc, dict):
@@ -1331,24 +1591,39 @@ def validate_plan_vs_stats_parity(
     kv = stats_doc.get("kv") if isinstance(stats_doc.get("kv"), dict) else {}
     plan_kv = str(plan_doc.get("resolved_kv_format") or "").strip().lower()
     stats_kv = str(kv.get("format") or "").strip().lower()
-    if plan_kv and stats_kv and plan_kv != stats_kv:
-        mismatches.append(f"kv.format mismatch: plan={plan_kv!r} vs stats={stats_kv!r}")
+    if plan_kv:
+        if not stats_kv:
+            mismatches.append(f"kv.format missing in stats (plan={plan_kv!r})")
+        elif plan_kv != stats_kv:
+            mismatches.append(f"kv.format mismatch: plan={plan_kv!r} vs stats={stats_kv!r}")
 
     batch = stats_doc.get("batch") if isinstance(stats_doc.get("batch"), dict) else {}
     rec_slots = plan_doc.get("recommended_max_slots")
+    explicit_target = type(expected_slots) is int and expected_slots > 0
+    target_slots = expected_slots if explicit_target else (rec_slots if type(rec_slots) is int and rec_slots > 0 else None)
+    target_label = "requested_slots" if explicit_target else "plan.recommended_max_slots"
     actual_slots = batch.get("max")
-    if isinstance(rec_slots, int) and rec_slots > 0 and isinstance(actual_slots, int) and actual_slots > 0:
-        if actual_slots > rec_slots:
+    if target_slots is not None:
+        if type(actual_slots) is not int or actual_slots <= 0:
+            mismatches.append(f"batch.max={actual_slots!r} missing/invalid (expected {target_label}={target_slots})")
+        elif actual_slots < target_slots:
             mismatches.append(
-                f"batch.max={actual_slots} exceeds plan.recommended_max_slots={rec_slots}"
+                f"batch.max={actual_slots} collapsed below {target_label}={target_slots}"
+            )
+        elif actual_slots > target_slots:
+            mismatches.append(
+                f"batch.max={actual_slots} exceeds {target_label}={target_slots}"
             )
 
     spec = plan_doc.get("spec") if isinstance(plan_doc.get("spec"), dict) else {}
     drafter = stats_doc.get("drafter") if isinstance(stats_doc.get("drafter"), dict) else {}
     plan_dk = str(spec.get("kind") or "").strip().lower()
     stats_dk = str(drafter.get("kind") or "").strip().lower()
-    if plan_dk and stats_dk and plan_dk != stats_dk:
-        mismatches.append(f"drafter.kind mismatch: plan={plan_dk!r} vs stats={stats_dk!r}")
+    if plan_dk:
+        if not stats_dk:
+            mismatches.append(f"drafter.kind missing in stats (plan={plan_dk!r})")
+        elif plan_dk != stats_dk:
+            mismatches.append(f"drafter.kind mismatch: plan={plan_dk!r} vs stats={stats_dk!r}")
 
     plan_dfmt = str(spec.get("drafter_format") or "").strip().lower()
     stats_dfmt = str(drafter.get("format") or "").strip().lower()
@@ -1357,12 +1632,101 @@ def validate_plan_vs_stats_parity(
 
     plan_nodes = spec.get("max_verify_nodes")
     stats_nodes = drafter.get("max_verify_nodes")
-    if isinstance(plan_nodes, int) and isinstance(stats_nodes, int) and plan_nodes != stats_nodes:
+    if type(plan_nodes) is int and type(stats_nodes) is int and plan_nodes != stats_nodes:
         mismatches.append(
             f"drafter.max_verify_nodes mismatch: plan={plan_nodes} vs stats={stats_nodes}"
         )
 
+    plan_shape = (plan_doc.get("layout_v1") or {}).get("shape")
+    plan_vrows = None
+    for cand in (
+        plan_shape.get("verify_rows") if isinstance(plan_shape, dict) else None,
+        plan_doc.get("verify_rows"),
+        plan_doc.get("max_spec_verify_rows"),
+    ):
+        if type(cand) is int and cand > 0:
+            plan_vrows = cand
+            break
+    live_vrows = None
+    for cand in (
+        stats_doc.get("verify_rows"),
+        stats_doc.get("max_spec_verify_rows"),
+        batch.get("verify_rows"),
+        drafter.get("verify_rows"),
+    ):
+        if type(cand) is int and cand > 0:
+            live_vrows = cand
+            break
+    if plan_vrows is not None and live_vrows is not None and live_vrows != plan_vrows:
+        mismatches.append(f"verify_rows mismatch: plan={plan_vrows} vs stats={live_vrows}")
+
+    planned_vram = _planned_vram_bytes(plan_doc, stats_doc)
+    live_vram, is_exact_owned = _live_vram_bytes(stats_doc)
+    if planned_vram is not None and live_vram is not None:
+        eff_min_tol = (
+            int(vram_tol_min_bytes)
+            if vram_tol_min_bytes is not None
+            else (512 * 1024 * 1024 if is_exact_owned else 1536 * 1024 * 1024)
+        )
+        vram_tol = max(int(planned_vram * vram_tol_pct), eff_min_tol)
+        delta_vram = live_vram - planned_vram
+        if abs(delta_vram) > vram_tol:
+            mismatches.append(
+                f"VRAM parity drift: plan={planned_vram} vs live={live_vram} "
+                f"(delta={delta_vram:+d}, tol={vram_tol})"
+            )
+    if isinstance(plan_shape, dict):
+        budget_b = plan_shape.get("vram_budget_bytes")
+        if type(budget_b) is int and budget_b > 0 and live_vram is not None and live_vram > budget_b:
+            mismatches.append(
+                f"live VRAM {live_vram} exceeds plan.vram_budget_bytes={budget_b}"
+            )
+
     spill = stats_doc.get("spill") if isinstance(stats_doc.get("spill"), dict) else {}
+    moe_cache = stats_doc.get("moe_cache") if isinstance(stats_doc.get("moe_cache"), dict) else {}
+    planned_moe_slots, is_dense_plan = _planned_moe_live_slots(plan_doc)
+    # Prefer spill.min_layer_live_slots (per-layer min in BOTH GPU moe_cache and hybrid spill_moe);
+    # moe_cache.live_slots is the sum across layers in hybrid spill mode.
+    raw_spill_min = spill.get("min_layer_live_slots")
+    raw_cache_live = moe_cache.get("live_slots")
+    if "min_layer_live_slots" in spill and type(raw_spill_min) is int:
+        raw_live_moe: Any = raw_spill_min
+    else:
+        raw_live_moe = raw_cache_live
+    if planned_moe_slots is not None:
+        if type(raw_live_moe) is not int or raw_live_moe <= 0:
+            mismatches.append(
+                f"MoE live_slots collapsed/missing: plan={planned_moe_slots} vs live={raw_live_moe!r}"
+            )
+        elif raw_live_moe < planned_moe_slots:
+            mismatches.append(
+                f"MoE live_slots collapsed: plan={planned_moe_slots} vs live={raw_live_moe}"
+            )
+    elif is_dense_plan:
+        for field_name, val in (
+            ("moe_cache.live_slots", raw_cache_live),
+            ("spill.min_layer_live_slots", raw_spill_min),
+        ):
+            if type(val) is int and val > 0:
+                mismatches.append(
+                    f"dense model reported unexpected MoE live_slots ({field_name}={val})"
+                )
+
+    gates = stats_doc.get("perf_gates") if isinstance(stats_doc.get("perf_gates"), dict) else {}
+    for scope_name, container in (("perf_gates", gates), ("stats", stats_doc)):
+        sealed = container.get("graph_cache_sealed")
+        if sealed is True or (type(sealed) is int and sealed != 0):
+            mismatches.append(f"{scope_name}.graph_cache_sealed={sealed!r} != 0")
+    for gkey in ("decode_graph", "spec_graph", "mega_graph"):
+        gval = str(gates.get(gkey) or "")
+        if "graph_cache_sealed" in gval:
+            mismatches.append(f"perf_gates.{gkey}={gval!r} hit graph_cache_sealed")
+    for note in gates.get("fallback_notes") or []:
+        if isinstance(note, dict):
+            tag = str(note.get("tag") or "").strip()
+            if tag in ("graph_live_capture_blocked", "graph_cache_sealed"):
+                mismatches.append(f"forbidden graph seal fallback note: {tag}(x{note.get('count', 1)})")
+
     if isinstance(plan_doc.get("has_spilled_experts"), bool) and isinstance(spill.get("active"), bool):
         if plan_doc["has_spilled_experts"] != spill["active"]:
             mismatches.append(
@@ -1448,6 +1812,9 @@ def validate_plan_vs_stats_parity(
     return mismatches
 
 
+validate_plan_vs_stats_parity = check_plan_vs_stats_parity
+
+
 def check_elastic_shrink_bound(
     released_moe_bytes: int,
     deficit_bytes: int,
@@ -1521,7 +1888,7 @@ def build_sm80_qwen4_gate_args(
     cc: str = "sm_80",
 ) -> list[str]:
     """Build A100/sm_80 (#474) Qwen4+DFlash2 release gate flags (zero tuning flags by default)."""
-    if cc.strip().lower() not in ("sm_80", "sm_86", "sm_89", "sm_120", "sm_120a"):
+    if cc.strip().lower() not in ("sm_80", "sm_86", "sm_89", "sm_120", "sm_120a", "sm_121", "sm_121a"):
         raise ValueError(f"unsupported compute capability for Qwen4 gate: {cc!r}")
     args: list[str] = []
     dflash = manifest.get("qwen4_dflash2")
@@ -1591,7 +1958,7 @@ WORKLOAD_KEYS = (
 )
 PERFORMANCE_CASES = frozenset({
     "A1_kv_8bit_reuse", "A2_kv_fp8_reuse", "A3_kv_seal2_1m", "A4_kv_seal4_seal42",
-    "A5_kv_k8v4_tq4", "B1_tight_20g_qwen4", "B2_tight_12g_qwen4",
+    "A5_kv_k8v4_tq4", "A8_muse_glimmer_reuse", "B1_tight_20g_qwen4", "B2_tight_12g_qwen4",
     "B3_tight_12g_mistral5", "L1_long_ctx_kv_grow", "Z1_zero_flag_defaults",
     "V1_vision_serve_matrix", "M2_wsl2_sim_ple_verify",
 })
@@ -1599,10 +1966,10 @@ _RATIO_POLICY_KEYS: frozenset[str] = frozenset(
     {"min_prefill_ratio", "min_decode_ratio", "min_verify_ratio", "min_ctx_ratio", "min_hwm_ratio"}
 )
 _GPU_TOKEN_ALIASES: dict[str, frozenset[str]] = {
-    "3090": frozenset({"3090", "rtx3090", "sm86"}),
-    "4090": frozenset({"4090", "rtx4090", "sm89"}),
-    "5090": frozenset({"5090", "rtx5090", "sm120"}),
-    "pro6000": frozenset({"pro6000", "rtxpro6000", "rtx6000", "sm120a"}),
+    "3090": frozenset({"3090", "rtx3090"}),
+    "4090": frozenset({"4090", "rtx4090"}),
+    "5090": frozenset({"5090", "rtx5090"}),
+    "pro6000": frozenset({"pro6000", "rtxpro6000", "rtx6000"}),
 }
 SERIES_PREFIX_RE = re.compile(r"^v(\d+)\.(\d+)(?:\.(?:\d+|x|\*))?", re.IGNORECASE)
 
@@ -1871,6 +2238,52 @@ def evaluate_case_floors(
                                 failures.append(
                                     f"{case_id}: serve_identity_checks[{key!r}]={checks.get(key)!r} (expected 'PASS')"
                                 )
+    if case_id in BATCH_MATRIX_CASE_IDS and isinstance(metrics.get("sub_cases"), dict):
+        for sub_k, sub_row in metrics["sub_cases"].items():
+            if not isinstance(sub_row, dict):
+                failures.append(f"{case_id}/{sub_k}: invalid sub_case entry")
+                continue
+            sub_req = sub_row.get("requested_slots")
+            sub_act = sub_row.get("actual_slots")
+            if type(sub_req) is int and int(sub_act or 0) != sub_req:
+                failures.append(f"{case_id}/{sub_k}: actual_slots={sub_act} != requested_slots={sub_req}")
+            if "serve_identity_pass" in sub_row and not bool(sub_row["serve_identity_pass"]):
+                failures.append(f"{case_id}/{sub_k}: check_serve_identity.py failed")
+            if "decode_graph" in sub_row:
+                spec_ok = _is_graph_ok(sub_row.get("spec_graph"), required=True)
+                _check_graph_gate(
+                    "decode_graph", sub_row["decode_graph"], failures, f"{case_id}/{sub_k}", required=not spec_ok
+                )
+            if "spec_graph" in sub_row:
+                _check_graph_gate(
+                    "spec_graph",
+                    sub_row["spec_graph"],
+                    failures,
+                    f"{case_id}/{sub_k}",
+                    required=bool(sub_row.get("require_spec_graph", False)),
+                )
+            for acc_key in ("c2_accept_rate", "post_c4_c2_accept_rate"):
+                if acc_key in sub_row and float(sub_row[acc_key] or 0.0) <= 1.0:
+                    failures.append(f"{case_id}/{sub_k}: {acc_key}={float(sub_row[acc_key] or 0.0):.2f} <= 1.0")
+            sub_levels = sub_row.get("concurrency_levels")
+            sub_checks = sub_row.get("serve_identity_checks")
+            if isinstance(sub_levels, (list, tuple)) and isinstance(sub_checks, dict):
+                spec = next((s for s in CASE_SPECS if s["id"] == case_id), {})
+                exp_k = ["repeat", "post_batch_solo"]
+                for flag in spec.get("serve_identity_flags", ()):
+                    mapped = _SERVE_IDENTITY_FLAG_TO_CHECK_KEY.get(flag)
+                    if mapped:
+                        exp_k.append(mapped)
+                for c in sub_levels:
+                    exp_k.append(f"batch_c{c}")
+                for key in exp_k:
+                    if sub_checks.get(key) != "PASS":
+                        failures.append(
+                            f"{case_id}/{sub_k}: serve_identity_checks[{key!r}]={sub_checks.get(key)!r} (expected 'PASS')"
+                        )
+            sub_parity = sub_row.get("plan_stats_parity_errors")
+            if isinstance(sub_parity, list) and sub_parity:
+                failures.append(f"{case_id}/{sub_k}: plan --json != /v1/stats parity: {sub_parity}")
     if "l0_multiarch_pass" in metrics and not bool(metrics["l0_multiarch_pass"]):
         bad_arches = [
             arch
@@ -1967,10 +2380,16 @@ def evaluate_case_floors(
                 f"{case_id}: invalid VRAM measurement (baseline_vram_mib={metrics.get('baseline_vram_mib')!r}, "
                 f"post_vram_mib={metrics.get('post_vram_mib')!r})"
             )
+    elastic_moe_active = bool(metrics.get("elastic_moe_active", True))
     if "baseline_live_slots" in metrics and "post_live_slots" in metrics:
         b_slots = metrics["baseline_live_slots"]
         p_slots = metrics["post_live_slots"]
-        if type(b_slots) is not int or b_slots <= 0 or type(p_slots) is not int:
+        if (
+            type(b_slots) is not int
+            or type(p_slots) is not int
+            or b_slots < 0
+            or (elastic_moe_active and b_slots <= 0)
+        ):
             failures.append(
                 f"{case_id}: invalid live_slots (baseline={b_slots!r}, post={p_slots!r}; expected > 0)"
             )
@@ -1981,7 +2400,12 @@ def evaluate_case_floors(
     if "baseline_direct_experts" in metrics and "post_direct_experts" in metrics:
         b_dir = metrics["baseline_direct_experts"]
         p_dir = metrics["post_direct_experts"]
-        if type(b_dir) is not int or b_dir <= 0 or type(p_dir) is not int:
+        if (
+            type(b_dir) is not int
+            or type(p_dir) is not int
+            or b_dir < 0
+            or (elastic_moe_active and b_dir <= 0)
+        ):
             failures.append(
                 f"{case_id}: invalid direct_experts (baseline={b_dir!r}, post={p_dir!r}; expected > 0)"
             )
@@ -2090,11 +2514,13 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
             )
         ctx = rung.get("fitted_ctx_tokens")
         slots = rung.get("live_moe_slots")
+        static_res = bool(rung.get("static_resident", False))
         dec = _finite_num(rung.get("decode_tok_s"))
         batch = rung.get("max_batch_slots")
         if (
             type(ctx) is not int or ctx <= 0
-            or type(slots) is not int or slots <= 0
+            or (not static_res and (type(slots) is not int or slots <= 0))
+            or (static_res and (type(slots) is not int or slots < 0))
             or dec is None or dec <= 0.0
             or type(batch) is not int or batch < 1
             or bool(rung.get("floor_collapsed", False))
@@ -2118,7 +2544,12 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
                     failures.append(
                         f"{case_id}: non-monotonic fitted_ctx_tokens ({prev['budget_gb']}GB={prev['fitted_ctx_tokens']} -> {b_gb}GB={ctx})"
                     )
-                if slots < int(prev["live_moe_slots"]):
+                prev_static = bool(prev.get("static_resident", False))
+                if prev_static and not static_res:
+                    failures.append(
+                        f"{case_id}: non-monotonic live_moe_slots ({prev['budget_gb']}GB=static_resident -> {b_gb}GB={slots})"
+                    )
+                elif not static_res and not prev_static and slots < int(prev["live_moe_slots"]):
                     failures.append(
                         f"{case_id}: non-monotonic live_moe_slots ({prev['budget_gb']}GB={prev['live_moe_slots']} -> {b_gb}GB={slots})"
                     )
@@ -2405,28 +2836,46 @@ def _compare_row(
     return failures
 
 
+_GPU_NAME_NOISE_TOKENS: frozenset[str] = frozenset({
+    "nvidia", "geforce", "corporation", "corp",
+    "workstation", "edition", "gpu", "pcie", "generation",
+})
+_GPU_SKU_VARIANT_RE = re.compile(r"\b(?:laptop|mobile|ti|super|d)\b")
+
+
+def _slugify_gpu_name(name: str) -> str:
+    raw = name.strip().lower()
+    if not raw or raw == "unknown":
+        return ""
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", raw) if tok and tok not in _GPU_NAME_NOISE_TOKENS]
+    if not tokens:
+        tokens = [tok for tok in re.split(r"[^a-z0-9]+", raw) if tok]
+    return "".join(tokens)
+
+
 def detect_gpu_tag(hardware: dict[str, Any] | None) -> str:
-    """Map hardware metadata (gpu_name / cc) to canonical release-gate baseline GPU tag."""
+    """Map hardware metadata (real gpu_name, or cc arch fallback) to canonical baseline GPU tag without SKU aliasing."""
     hw = hardware if isinstance(hardware, dict) else {}
-    name = str(hw.get("gpu_name") or "").lower()
+    name = str(hw.get("gpu_name") or "").strip().lower()
     cc = str(hw.get("cc") or "").lower().strip()
-    if "pro 6000" in name or "pro6000" in name or "rtx 6000" in name:
-        return "pro6000"
-    if "5090" in name:
-        return "5090"
-    if "4090" in name:
-        return "4090"
-    if "3090" in name:
-        return "3090"
-    cc_map = {
-        "sm_86": "3090",
-        "sm_89": "4090",
-        "sm_120": "5090",
-        "sm_120a": "pro6000",
-    }
-    if cc in cc_map:
-        return cc_map[cc]
-    return cc.replace("_", "") if cc and cc != "unknown" else "unknown"
+    if name and name != "unknown":
+        if "pro 6000" in name or "pro6000" in name:
+            return "pro6000"
+        if "rtx 6000" in name and "ada" not in name:
+            return "pro6000"
+        if not _GPU_SKU_VARIANT_RE.search(name):
+            if re.search(r"\b5090\b", name):
+                return "5090"
+            if re.search(r"\b4090\b", name):
+                return "4090"
+            if re.search(r"\b3090\b", name):
+                return "3090"
+        slug = _slugify_gpu_name(name)
+        if slug:
+            return slug
+    if cc and cc != "unknown":
+        return cc.replace("_", "")
+    return "unknown"
 
 
 def _baseline_version_key(stem: str, doc: dict[str, Any]) -> tuple[int, int, int]:
@@ -2456,10 +2905,7 @@ def discover_latest_baseline(
     gpu_tag = detect_gpu_tag(hardware)
     if gpu_tag == "unknown":
         return None
-    cc_raw = str((hardware or {}).get("cc") or "").lower().replace("_", "")
     tokens = set(_accepted_gpu_tokens(gpu_tag))
-    if cc_raw and cc_raw != "unknown":
-        tokens.add(cc_raw)
     patterns = [f"v*_release_gate_{tok}_*.json" for tok in sorted(tokens)]
 
     candidates: list[tuple[tuple[int, int, int], str, float, str, Path]] = []
@@ -3040,17 +3486,15 @@ def build_a2_args(manifest: dict[str, Path]) -> list[str]:
 
 
 def build_b3_subcase_args() -> dict[str, list[str]]:
-    """Build Mistral 5 tight-budget CLI args (vision=off, MXFP4 at 24GB, Q4_K_XL at 12GB)."""
+    """Build Mistral 5 tight-budget CLI args (MXFP4 at 24GB, Q4_K_XL at 12GB)."""
     return {
         "mxfp4_24g": [
-            "--vision", "off",
             "--vram-budget", "24gb",
             "--spill-mode", "hybrid",
             "--ctx", "65536",
             "--kv-grow", "on",
         ],
         "q4kxl_12g": [
-            "--vision", "off",
             "--vram-budget", "12gb",
             "--spill-mode", "auto",
             "--ctx", "65536",
@@ -3759,6 +4203,7 @@ def _run_batch_matrix_case(
                 and type(floor_doc.get("recommended_max_slots")) is int
                 and floor_doc["recommended_max_slots"] >= min_floor
             ):
+                plan_doc = floor_doc
                 admissible_slots = floor_doc["recommended_max_slots"]
     levels = batch_matrix_concurrency_levels(admissible_slots, max_cap=16, min_floor=min_floor)
     requested_slots = max(levels)
@@ -3802,8 +4247,6 @@ def _run_batch_matrix_case(
         ]
         if slow_mmap:
             id_cmd += ["--max-overlap-ratio", "1.15"]
-        if case_id == "C2_batch_matrix_nemochonk" and plan_doc.get("has_spilled_experts") is True:
-            id_cmd += ["--allow-top2-tie"]
         id_rc = subprocess.run(
             id_cmd,
             cwd=ROOT,
@@ -3827,11 +4270,18 @@ def _run_batch_matrix_case(
         stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
         sstats = parse_server_stats(stats_raw)
 
+    spec_kind = str((plan_doc.get("spec") or {}).get("kind") or "").strip().lower()
+    live_drafter_kind = str(sstats.get("drafter_kind") or "").strip().lower()
+    any_spec_log = any(rec.get("spec_graph", "N/A") != "N/A" for rec in (*c2_recs, *post_c2_recs))
+    has_drafter = spec_kind != "none" and not (
+        spec_kind == "" and live_drafter_kind == "none" and not any_spec_log
+    )
     spec_graph = sstats["spec_graph"]
     for rec in (*c2_recs, *post_c2_recs):
-        spec_graph = _worst_graph(spec_graph, rec.get("spec_graph", "N/A"), required=True)
+        spec_graph = _worst_graph(spec_graph, rec.get("spec_graph", "N/A"), required=has_drafter)
+    parity_errors = check_plan_vs_stats_parity(plan_doc, stats_raw, expected_slots=requested_slots)
 
-    return {
+    out_row: dict[str, Any] = {
         "model_id": model_id,
         "requested_slots": requested_slots,
         "actual_slots": sstats["actual_slots"],
@@ -3839,13 +4289,16 @@ def _run_batch_matrix_case(
         "serve_identity_pass": id_rc.returncode == 0,
         "serve_identity_checks": serve_identity_checks,
         "serve_identity_failures": _extract_serve_identity_failures(id_rc),
-        "require_spec_graph": True,
+        "require_spec_graph": has_drafter,
         "decode_graph": sstats["decode_graph"],
         "spec_graph": spec_graph,
-        "c2_accept_rate": _min_total_tokens_per_round(c2_recs),
-        "post_c4_c2_accept_rate": _min_total_tokens_per_round(post_c2_recs),
+        "plan_stats_parity_errors": parity_errors,
         "perf_warns": sorted(set(full_perf["perf_warns"] + sstats["perf_warns"])),
     }
+    if has_drafter:
+        out_row["c2_accept_rate"] = _min_total_tokens_per_round(c2_recs)
+        out_row["post_c4_c2_accept_rate"] = _min_total_tokens_per_round(post_c2_recs)
+    return out_row
 
 
 def _match_quant_token(text: str) -> str | None:
@@ -4091,24 +4544,69 @@ def _run_quality(
     plan = resolve_truetok_plan(family, manifest, vram_gib=vram_gib, cc=cc, mode=mode, check_exists=check_exists)
     if plan is None:
         raise ValueError(f"missing manifest checkpoint for truetok model family {family!r}")
+    plan_doc = run_seppia_plan_json(binary, plan["model_path"], plan["flags"], label=f"truetok[{family}]")
     launch = _server_command(binary, plan["model_path"], plan["flags"], port)
     with managed_server(binary, plan["model_path"], plan["flags"], port) as (url, _):
         stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
         model = str(stats.get("model") or "").strip()
         if not model:
             raise ValueError("truetok server /v1/stats missing model id")
+        parity_errs = check_plan_vs_stats_parity(plan_doc, stats)
+        if parity_errs:
+            raise RuntimeError(f"truetok[{family}] plan != live parity failed: {parity_errs}")
         live_kv, live_drafter = _extract_live_truetok_config(stats)
         live_plan = {**plan, "kv_dtype": live_kv, "drafter": live_drafter}
         print(f"    [truetok:{family}] live /v1/stats: model={model} kv={live_kv} drafter={live_drafter}", flush=True)
         subprocess.run(build_truetok_eval_cmd(url, model, revision, launch, live_plan, output), cwd=ROOT, check=True)
     subprocess.run(["truetok", "verify", str(output)], cwd=ROOT, check=True)
-    return _quality_metrics(
+    metrics = _quality_metrics(
         json.loads(output.read_text(encoding="utf-8")), model, revision,
         expected_quant=live_plan["quant"],
         expected_kv_dtype=None if live_kv == "auto" else live_kv,
         expected_drafter=None if live_drafter == "auto" else live_drafter,
         mode=mode, require_c8="8" in live_plan["concurrencies"].split(","),
     )
+    metrics["plan_stats_parity_ok"] = True
+    return metrics
+
+
+def _verify_shipped_models_plan_parity(
+    seppia_bin: Path,
+    manifest: dict[str, Path],
+    port: int,
+    *,
+    vram_gib: float = 0.0,
+    cc: str = "",
+    skip_families: frozenset[str] = frozenset(),
+    check_exists: bool = True,
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+    """Verify strict bidirectional `seppia plan --json` == live `/v1/stats` parity across all manifest-present shipped models."""
+    results: dict[str, dict[str, Any]] = {}
+    parity_errors: list[str] = []
+    warns: list[str] = []
+    for fam in TRUETOK_MODEL_SPECS:
+        if fam in skip_families:
+            continue
+        plan = resolve_truetok_plan(fam, manifest, vram_gib=vram_gib, cc=cc, mode="core", check_exists=check_exists)
+        if plan is None:
+            continue
+        plan_doc = run_seppia_plan_json(seppia_bin, plan["model_path"], plan["flags"], label=f"parity[{fam}]")
+        with managed_server(seppia_bin, plan["model_path"], plan["flags"], port) as (url, _log_path):
+            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+        errs = check_plan_vs_stats_parity(plan_doc, stats_raw)
+        sstats = parse_server_stats(stats_raw)
+        results[fam] = {
+            "model_slot": plan["slot"],
+            "kv_format": sstats["kv_format"],
+            "drafter_kind": sstats["drafter_kind"],
+            "actual_slots": sstats["actual_slots"],
+            "recommended_max_slots": plan_doc.get("recommended_max_slots"),
+            "min_layer_live_slots": sstats.get("min_layer_live_slots"),
+            "plan_stats_parity_errors": errs,
+        }
+        parity_errors.extend(f"[{fam}] {e}" for e in errs)
+        warns.extend(sstats.get("perf_warns") or [])
+    return results, parity_errors, sorted(set(warns))
 
 
 def format_truetok_summary_table(truetok_models: dict[str, dict[str, Any]]) -> str:
@@ -4203,7 +4701,9 @@ def _run_case(
     check_growth: bool = False,
     tier: str = "release",
     vram_gib: float = 0.0,
+    gpu_cc: str = "",
     backing_tier: str | None = None,
+    skip_parity_families: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     cid = spec["id"]
 
@@ -4228,15 +4728,25 @@ def _run_case(
         )
 
     if cid == "A3_kv_seal2_1m":
-        vram_gib = float(collect_hardware_metadata().get("vram_gib") or 0.0)
+        a3_args = [
+            "--drafter", "dflash2",
+            "--drafter-path", str(manifest["qwen4_dflash2"]),
+            "--quant", "kv=seal2",
+            "--ctx", "1048576",
+            "--kv-grow", "on",
+            "--strict-fastpath",
+        ]
+        plan_doc = run_seppia_plan_json(seppia_bin, manifest["qwen4_iq4xs"], a3_args, label=cid)
+        planned_slots, _ = _planned_moe_live_slots(plan_doc)
+        moe_floor = planned_slots if (plan_doc.get("has_spilled_experts") is True and planned_slots) else None
         return _run_reuse(
             seppia_bin,
             manifest["qwen4_iq4xs"],
-            ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]), "--quant", "kv=seal2", "--ctx", "1048576", "--kv-grow", "on", "--strict-fastpath"],
+            a3_args,
             port,
             "seal2",
             "qwen4_iq4xs",
-            moe_slot_floor=200 if vram_gib <= 28.0 else None,
+            moe_slot_floor=moe_floor,
         )
 
     if cid == "A4_kv_seal4_seal42":
@@ -4281,6 +4791,40 @@ def _run_case(
         return {
             "model_id": slot_name,
             **sv,
+        }
+
+    if cid == "A8_muse_glimmer_reuse":
+        model_path = manifest["muse_glimmer_checkpoint"]
+        extra_args = ["--ctx", "32768", "--strict-fastpath"]
+        dpath = manifest.get("muse_glimmer_dflash2")
+        if dpath is not None and dpath.exists():
+            extra_args = ["--drafter-path", str(dpath), *extra_args]
+        plan_doc = run_seppia_plan_json(seppia_bin, model_path, extra_args, label=cid)
+        prompt = make_reuse_prompt(2048)
+        followup = prompt + "\nConfirm again concisely."
+        with managed_server(seppia_bin, model_path, extra_args, port) as (url, log_path):
+            _chat_completion(url, prompt, max_tokens=64)
+            _chat_completion(url, followup, max_tokens=64)
+            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        perf = parse_perf_lines(log_text)
+        sstats = parse_server_stats(stats_raw)
+        recs = perf["records"]
+        if len(recs) < 2:
+            raise RuntimeError(f"A8 expected >=2 [seppia:perf] lines, got {len(recs)}")
+        turn1, turn2 = recs[-2], recs[-1]
+        return {
+            "model_id": "muse_glimmer_checkpoint",
+            **_decode_measurements(stats_raw, turn2),
+            "reuse_mode": turn2["reuse_mode"],
+            "reused_pct": turn2["reused_pct"],
+            "prefill_tok_s": turn1["prefill_tok_s"],
+            "ttft_ms": turn2["ttft_ms"],
+            "accept_rate": turn2["accept_rate"],
+            "decode_graph": turn2["decode_graph"],
+            "spec_graph": turn2["spec_graph"],
+            "plan_stats_parity_errors": check_plan_vs_stats_parity(plan_doc, stats_raw),
+            "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
         }
 
     if cid == "F1_tiny_fixtures_golden":
@@ -4336,8 +4880,8 @@ def _run_case(
                 worst_kl = max(worst_kl, float(val["max_kl"]))
                 all_warns.extend(val.get("perf_warns", []))
 
-        fixed_dim_schema_only: dict[str, str] = {}
-        for fam in ggl.CANONICAL_FAMILIES:
+        missing_fixed_dim: list[str] = []
+        for fam in CANONICAL_ARCH_FAMILIES:
             if fam in ggl.DYNAMIC_DIM_RUNTIME_FAMILIES:
                 continue
             fid = f"tiny_{fam}_2l"
@@ -4350,18 +4894,49 @@ def _run_case(
                 raise RuntimeError(
                     f"F1: expected reference_oracle='pytorch_fp32' in {golden_path}, got {gdoc.get('reference_oracle')!r}"
                 )
-            fixed_dim_schema_only[fam] = "verified_schema_only_fixed_dim_runtime"
+            ckpt_slot = FAMILY_MANIFEST_SLOTS.get(fam, ("", ""))[0]
+            ckpt_path = manifest.get(ckpt_slot) if ckpt_slot else None
+            if ckpt_path is not None and ckpt_path.exists():
+                real_ref = resolve_family_golden_path(fam, manifest, model_path=ckpt_path)
+                if real_ref is not None:
+                    val = run_validate_logits_json(seppia_bin, ckpt_path, real_ref)
+                    sub_results[f"{fam}_real_validate"] = val
+                    worst_kl = max(worst_kl, float(val["max_kl"]))
+                    all_warns.extend(val.get("perf_warns", []))
+                else:
+                    sv = run_self_validate_checkpoint(seppia_bin, ckpt_path)
+                    sub_results[f"{fam}_real_validate"] = {
+                        "pass": bool(sv["self_validate_determinism_ok"]),
+                        "max_kl": 0.0,
+                        "mean_kl": 0.0,
+                        "top1_rate": 1.0 if sv["self_validate_determinism_ok"] else 0.0,
+                        "non_finite_stages": int(sv["logit_non_finite_stages"]),
+                        "prompt_ids_match": True,
+                        "reference_oracle": sv["reference_oracle"],
+                        "decode_graph": sv["decode_graph"],
+                    }
+                    all_warns.extend(sv.get("perf_warns", []))
+            else:
+                missing_fixed_dim.append(fam)
 
-        return {
+        if missing_fixed_dim and tier == "release":
+            raise RuntimeError(
+                f"F1: refusing to skip live seppia validate for fixed-dim families {missing_fixed_dim} "
+                "(provide checkpoint in manifest)"
+            )
+
+        out_f1: dict[str, Any] = {
             "model_id": "tiny_fixtures_all6",
             "logit_validate_pass": all(v["pass"] for v in sub_results.values()),
             "logit_kl_max": worst_kl,
             "logit_non_finite_stages": sum(int(v["non_finite_stages"]) for v in sub_results.values()),
             "logit_prompt_ids_match": all(v["prompt_ids_match"] for v in sub_results.values()),
             "sub_cases": sub_results,
-            "fixed_dim_schema_only_families": fixed_dim_schema_only,
             "perf_warns": all_warns,
         }
+        if missing_fixed_dim:
+            out_f1["missing_fixed_dim_checkpoints"] = missing_fixed_dim
+        return out_f1
 
     if cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
         budget_gb = 20 if cid == "B1_tight_20g_qwen4" else 12
@@ -4501,7 +5076,7 @@ def _run_case(
         return _run_batch_matrix_case(
             seppia_bin,
             manifest["mistral5_mxfp4"],
-            ["--vision", "off", "--ctx", "32768"],
+            ["--ctx", "32768"],
             port,
             "mistral5_mxfp4",
             cid,
@@ -4511,17 +5086,66 @@ def _run_case(
         )
 
     if cid == "C3_batch_matrix_qwen":
-        return _run_batch_matrix_case(
+        id_flags = tuple(spec.get("serve_identity_flags", BATCH_TORTURE_SERVE_IDENTITY_FLAGS))
+        primary_path = manifest["qwen4_iq4xs"]
+        primary_res = _run_batch_matrix_case(
             seppia_bin,
-            manifest["qwen4_iq4xs"],
+            primary_path,
             ["--ctx", "32768"],
             port,
             "qwen4_iq4xs",
             cid,
             vram_gib=vram_gib,
             backing_tier=backing_tier,
-            serve_identity_flags=tuple(spec.get("serve_identity_flags", BATCH_TORTURE_SERVE_IDENTITY_FLAGS)),
+            serve_identity_flags=id_flags,
         )
+        optional_drafters = {
+            "qwen36_fp8_or_nvfp4": "qwen36_dflash2",
+            "muse_glimmer_checkpoint": "muse_glimmer_dflash2",
+            "inkling2_q4km": "inkling2_dflash2",
+        }
+        sub_cases: dict[str, dict[str, Any]] = {}
+        all_parity_errs = list(primary_res.get("plan_stats_parity_errors") or [])
+        all_warns = list(primary_res.get("perf_warns") or [])
+        all_id_pass = bool(primary_res.get("serve_identity_pass", False))
+        all_id_fails = list(primary_res.get("serve_identity_failures") or [])
+        worst_dg = primary_res.get("decode_graph", "N/A")
+        for opt_slot in spec.get("optional_slots", ()):
+            opt_path = manifest.get(opt_slot)
+            if opt_path is None:
+                continue
+            if primary_path.exists() and not opt_path.exists():
+                continue
+            opt_extra = ["--ctx", "32768"]
+            dslot = optional_drafters.get(opt_slot)
+            if dslot and manifest.get(dslot) is not None and manifest[dslot].exists():
+                opt_extra = ["--drafter-path", str(manifest[dslot]), *opt_extra]
+            opt_res = _run_batch_matrix_case(
+                seppia_bin,
+                opt_path,
+                opt_extra,
+                port,
+                opt_slot,
+                cid,
+                vram_gib=vram_gib,
+                backing_tier=backing_tier,
+                serve_identity_flags=id_flags,
+            )
+            sub_cases[opt_slot] = opt_res
+            all_id_pass = all_id_pass and bool(opt_res.get("serve_identity_pass", False))
+            if not opt_res.get("serve_identity_pass", False):
+                all_id_fails.extend(f"[{opt_slot}] {f}" for f in (opt_res.get("serve_identity_failures") or ["failed"]))
+            all_parity_errs.extend(f"[{opt_slot}] {e}" for e in (opt_res.get("plan_stats_parity_errors") or []))
+            all_warns.extend(opt_res.get("perf_warns") or [])
+            worst_dg = _worst_graph(worst_dg, opt_res.get("decode_graph", "N/A"), required=True)
+        if sub_cases:
+            primary_res["sub_cases"] = {"qwen4_iq4xs": dict(primary_res), **sub_cases}
+            primary_res["serve_identity_pass"] = all_id_pass
+            primary_res["serve_identity_failures"] = all_id_fails
+            primary_res["decode_graph"] = worst_dg
+            primary_res["plan_stats_parity_errors"] = all_parity_errs
+            primary_res["perf_warns"] = sorted(set(all_warns))
+        return primary_res
 
     if cid == "D1_quant_lora_ctrlvec":
         probe_prompt = "State 17 * 23 as a single integer and nothing else."
@@ -4553,8 +5177,9 @@ def _run_case(
                 out_features=q_out,
                 zero_delta=False,
             )
+            cv_hidden, cv_layers = detect_model_geometry(q4, seppia_bin=seppia_bin)
             cv_path = tmp / "ctrlvec.gguf"
-            write_synthetic_control_vector_gguf(cv_path)
+            write_synthetic_control_vector_gguf(cv_path, hidden=cv_hidden, layers=cv_layers)
 
             base_q36 = run_probe(q36, [])
             zero_q36 = run_probe(q36, ["--lora", f"{lora_zero}:1.0"])
@@ -4567,6 +5192,8 @@ def _run_case(
             "lora_target_prefix": q_stem,
             "lora_in_features": q_in,
             "lora_out_features": q_out,
+            "ctrlvec_hidden": cv_hidden,
+            "ctrlvec_layers": cv_layers,
             "lora_zero_delta_exact": base_q36 == zero_q36 and bool(base_q36.strip()),
             "lora_active_ok": bool(act_q36.strip()),
             "ctrlvec_zero_delta_exact": base_q4 == zero_cv and bool(base_q4.strip()),
@@ -4677,21 +5304,28 @@ def _run_case(
                         f"check_nsys_budget.py failed (rc={bud_p.returncode}): {diag[-1200:]}"
                     )
                 out["nsys_checked"] = True
+            parity_map, parity_errs, parity_warns = _verify_shipped_models_plan_parity(
+                seppia_bin,
+                manifest,
+                port,
+                vram_gib=vram_gib,
+                cc=gpu_cc,
+                skip_families=skip_parity_families,
+                check_exists=True,
+            )
+            if parity_map:
+                out["model_parity"] = parity_map
+            if parity_errs:
+                out["plan_stats_parity_errors"] = parity_errs
+            if parity_warns:
+                out["perf_warns"] = sorted(set([*out["perf_warns"], *parity_warns]))
             return out
 
     if cid == "Z1_zero_flag_defaults":
         model_path = manifest["qwen4_iq4xs"]
         extra_args: list[str] = []
         forbidden = assert_zero_tuning_flags(extra_args)
-        plan_proc = subprocess.run(
-            [str(seppia_bin), "plan", str(model_path), "--json"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if plan_proc.returncode != 0:
-            raise RuntimeError(f"seppia plan --json failed (rc={plan_proc.returncode}): {plan_proc.stderr[-400:]}")
-        plan_doc = json.loads(plan_proc.stdout)
+        plan_doc = run_seppia_plan_json(seppia_bin, model_path, label=cid)
         prompt = make_reuse_prompt(2048)
         with managed_server(seppia_bin, model_path, extra_args, port) as (url, log_path):
             _chat_completion(url, prompt, max_tokens=64)
@@ -4704,7 +5338,17 @@ def _run_case(
         if len(recs) < 2:
             raise RuntimeError(f"Z1 expected >=2 [seppia:perf] lines, got {len(recs)}")
         turn1, turn2 = recs[-2], recs[-1]
-        parity_errors = validate_plan_vs_stats_parity(plan_doc, stats_raw)
+        q4_parity_errors = check_plan_vs_stats_parity(plan_doc, stats_raw)
+        extra_parity_map, extra_parity_errs, extra_parity_warns = _verify_shipped_models_plan_parity(
+            seppia_bin,
+            manifest,
+            port,
+            vram_gib=vram_gib,
+            cc=gpu_cc,
+            skip_families=frozenset({"qwen4"}),
+            check_exists=True,
+        )
+        parity_errors = [*q4_parity_errors, *extra_parity_errs]
         require_l2_hints = True
         try:
             doc_p = subprocess.run(
@@ -4721,7 +5365,7 @@ def _run_case(
                     require_l2_hints = build_l2
         except Exception:  # noqa: BLE001
             pass
-        return {
+        out_z1: dict[str, Any] = {
             "model_id": "qwen4_iq4xs",
             **_decode_measurements(stats_raw, turn2),
             "zero_tuning_flags_ok": len(forbidden) == 0,
@@ -4737,14 +5381,26 @@ def _run_case(
             "reused_pct": turn2["reused_pct"],
             "prefill_tok_s": turn1["prefill_tok_s"],
             "accept_rate": turn2["accept_rate"],
-            "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
+            "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"] + extra_parity_warns)),
         }
+        if extra_parity_map:
+            out_z1["model_parity"] = {
+                "qwen4": {
+                    "model_slot": "qwen4_iq4xs",
+                    "kv_format": sstats["kv_format"],
+                    "drafter_kind": sstats["drafter_kind"],
+                    "actual_slots": sstats["actual_slots"],
+                    "recommended_max_slots": plan_doc.get("recommended_max_slots"),
+                    "min_layer_live_slots": sstats.get("min_layer_live_slots"),
+                    "plan_stats_parity_errors": q4_parity_errors,
+                },
+                **extra_parity_map,
+            }
+        return out_z1
 
     if cid == "L1_long_ctx_kv_grow":
         model_path = manifest["qwen4_iq4xs"]
         extra_args = build_l1_args(manifest, kv_format="fp8", ctx_tokens=1048576)
-        if float(collect_hardware_metadata().get("vram_gib") or 0.0) > 28.0:
-            extra_args = [*extra_args, "--vram-budget", "24gb"]
         short_prompt = "State 19 * 29 as a single integer."
         long_prompt = make_reuse_prompt(524288)
         with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=240.0) as (url, log_path):
@@ -4793,9 +5449,6 @@ def _run_case(
         import base64
 
         model_path = manifest["qwen4_iq4xs"]
-        extra_args = ["--vision", "dynamic", "--ctx", "8192", "--kv-grow"]
-        if manifest.get("qwen4_mmproj"):
-            extra_args.extend(["--vision-path", str(manifest["qwen4_mmproj"])])
         fixture_path = ROOT / "tests" / "golden" / "vision" / "fixtures" / "solid_red_40x40.png"
         if not fixture_path.exists():
             raise RuntimeError(f"V1 missing vision fixture: {fixture_path}")
@@ -4844,33 +5497,71 @@ def _run_case(
                 return ""
             return str((choices[0].get("message") or {}).get("content") or "")
 
-        with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=180.0) as (
-            url,
-            log_path,
-        ):
-            r1a = _vision_chat(url, turn1_messages)
-            r1b = _vision_chat(url, turn1_messages)
-            _vision_chat(url, turn2_messages)
-            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-            log_text = log_path.read_text(encoding="utf-8", errors="replace")
-        perf = parse_perf_lines(log_text)
-        recs = perf["records"]
-        if len(recs) < 3:
-            raise RuntimeError(f"V1 expected >=3 [seppia:perf] lines, got {len(recs)}")
-        return {
-            "model_id": "qwen4_iq4xs",
-            "decode_graph": recs[-1]["decode_graph"],
-            "vision_repeat_exact": r1a == r1b and len(r1a) > 0,
-            "vision_reuse_ok": (
-                recs[-1]["reuse_mode"] in ("extend", "checkpoint", "parked")
-                and float(recs[-1]["reused_pct"]) > 0.0
-            ),
-            "reuse_mode": recs[-1]["reuse_mode"],
-            "turn2_reused_pct": recs[-1]["reused_pct"],
-            "prefill_tok_s": recs[-3]["prefill_tok_s"],
-            **_decode_measurements(stats_raw, recs[-1]),
-            "perf_warns": sorted(set(perf["perf_warns"])),
-        }
+        def _run_vision_for_model(m_path: Path, m_id: str, mmproj_path: Path | None) -> dict[str, Any] | None:
+            mm_args = ["--vision-path", str(mmproj_path)] if (mmproj_path is not None and mmproj_path.exists()) else []
+            if m_id != "qwen4_iq4xs":
+                probe_plan = run_seppia_plan_json(
+                    seppia_bin, m_path, ["--ctx", "8192", "--kv-grow", *mm_args], label=f"V1[{m_id}]"
+                )
+                if str(probe_plan.get("vision_mode") or "").strip().lower() == "off":
+                    return None
+            v_args = ["--vision", "dynamic", "--ctx", "8192", "--kv-grow", *mm_args]
+            with managed_server(seppia_bin, m_path, v_args, port, startup_timeout_s=180.0) as (
+                url,
+                log_path,
+            ):
+                init_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                if init_stats.get("has_vision") is False:
+                    raise RuntimeError(f"V1[{m_id}]: server started with has_vision=False despite --vision dynamic")
+                r1a = _vision_chat(url, turn1_messages)
+                r1b = _vision_chat(url, turn1_messages)
+                _vision_chat(url, turn2_messages)
+                stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            perf = parse_perf_lines(log_text)
+            recs = perf["records"]
+            if len(recs) < 3:
+                raise RuntimeError(f"V1[{m_id}] expected >=3 [seppia:perf] lines, got {len(recs)}")
+            return {
+                "model_id": m_id,
+                "decode_graph": recs[-1]["decode_graph"],
+                "vision_repeat_exact": r1a == r1b and len(r1a) > 0,
+                "vision_reuse_ok": (
+                    recs[-1]["reuse_mode"] in ("extend", "checkpoint", "parked")
+                    and float(recs[-1]["reused_pct"]) > 0.0
+                ),
+                "reuse_mode": recs[-1]["reuse_mode"],
+                "turn2_reused_pct": recs[-1]["reused_pct"],
+                "prefill_tok_s": recs[-3]["prefill_tok_s"],
+                **_decode_measurements(stats_raw, recs[-1]),
+                "perf_warns": sorted(set(perf["perf_warns"])),
+            }
+
+        primary_v1 = _run_vision_for_model(model_path, "qwen4_iq4xs", manifest.get("qwen4_mmproj"))
+        assert primary_v1 is not None
+        opt_vision_slots = (
+            ("qwen36_fp8_or_nvfp4", "qwen36_mmproj"),
+            ("mistral5_mxfp4", "mistral5_mmproj"),
+            ("muse_glimmer_checkpoint", "muse_glimmer_mmproj"),
+            ("inkling2_q4km", "inkling2_mmproj"),
+        )
+        v1_subs: dict[str, dict[str, Any]] = {}
+        for slot_name, mm_slot in opt_vision_slots:
+            opt_p = manifest.get(slot_name)
+            if opt_p is None or (model_path.exists() and not opt_p.exists()):
+                continue
+            sub_res = _run_vision_for_model(opt_p, slot_name, manifest.get(mm_slot))
+            if sub_res is not None:
+                v1_subs[slot_name] = sub_res
+        if v1_subs:
+            all_rows = [primary_v1, *v1_subs.values()]
+            primary_v1["sub_cases"] = {"qwen4_iq4xs": dict(primary_v1), **v1_subs}
+            primary_v1["vision_repeat_exact"] = all(bool(r["vision_repeat_exact"]) for r in all_rows)
+            primary_v1["vision_reuse_ok"] = all(bool(r["vision_reuse_ok"]) for r in all_rows)
+            for r in v1_subs.values():
+                primary_v1["decode_graph"] = _worst_graph(primary_v1["decode_graph"], r["decode_graph"], required=True)
+            primary_v1["perf_warns"] = sorted(set(w for r in all_rows for w in r.get("perf_warns", [])))
+        return primary_v1
 
     if cid == "M1_auto_ctx_near_max_admit":
         extra_args = [
@@ -5024,7 +5715,8 @@ def _run_case(
         }
 
     if cid == "M5_vram_budget_ladder":
-        budgets = M5_QUICK_BUDGETS_GB if tier == "quick" else M5_RELEASE_BUDGETS_GB
+        eff_vram_gib = vram_gib if vram_gib > 0.0 else float(collect_hardware_metadata().get("vram_gib") or 0.0)
+        budgets = compute_vram_ladder_budgets(eff_vram_gib, tier=tier)
         model_path = manifest["qwen4_iq4xs"]
         prompt = make_reuse_prompt(2048)
         followup_warm = prompt + "\nBriefly summarize the key points above."
@@ -5073,10 +5765,18 @@ def _run_case(
                 kv_d = stats_raw.get("kv") or {}
                 adm_d = stats_raw.get("admission") or {}
                 fitted_ctx = int(kv_d.get("max_tokens") or 0)
+                spill_d = stats_raw.get("spill") if isinstance(stats_raw.get("spill"), dict) else {}
+                moe_d = stats_raw.get("moe_cache") if isinstance(stats_raw.get("moe_cache"), dict) else {}
                 live_slots = int(
                     sstats.get("min_layer_live_slots")
-                    or (stats_raw.get("moe_cache") or {}).get("live_slots")
+                    or moe_d.get("live_slots")
                     or 0
+                )
+                static_resident = (
+                    live_slots == 0
+                    and spill_d.get("active") is False
+                    and int(spill_d.get("spilled_layers") or 0) == 0
+                    and int(moe_d.get("max_slots") or 0) == 0
                 )
                 timed_recs = recs[-3:] if len(recs) >= 3 else recs
                 timed_speeds = sorted(float(r["decode_tok_s"]) for r in timed_recs)
@@ -5097,12 +5797,12 @@ def _run_case(
                     or adm_d.get("floor_collapsed")
                     or stats_raw.get("floor_collapsed")
                     or fitted_ctx <= 0
-                    or live_slots <= 0
+                    or (not static_resident and live_slots <= 0)
                     or decode_tok_s <= 0.0
                     or batch_slots < 1
                     or any("floor_collapse" in w or "kv_grow_oom_clamped" in w for w in warns)
                 )
-                rungs.append({
+                rung_entry: dict[str, Any] = {
                     "budget_gb": float(b_gb),
                     "budget_bytes": int(round(b_gb * (1024 ** 3))),
                     "nvml_process_vram_bytes": nvml_bytes,
@@ -5114,7 +5814,10 @@ def _run_case(
                     "decode_graph": rung_dg,
                     "floor_collapsed": floor_collapsed,
                     "perf_warns": warns,
-                })
+                }
+                if static_resident:
+                    rung_entry["static_resident"] = True
+                rungs.append(rung_entry)
         finally:
             gpu_mon.close()
         return {
@@ -5132,8 +5835,6 @@ def _run_case(
             "--kv-grow", "on",
             "--quant", "kv=seal2",
         ]
-        if float(collect_hardware_metadata().get("vram_gib") or 0.0) > 28.0:
-            extra_args.extend(["--vram-budget", "24gb"])
         short_prompt = "State 23 * 29 as a single integer."
         mid_prompt = make_reuse_prompt(16384)
         pid_box: list[int] = []
@@ -5232,6 +5933,12 @@ def _run_case(
             and fitted_ctx >= M6_MIN_FITTED_CTX_TOKENS,
             "fitted_ctx_tokens": fitted_ctx,
             "min_fitted_ctx_tokens": M6_MIN_FITTED_CTX_TOKENS,
+            "elastic_moe_active": bool(
+                s_base.get("spill_active")
+                or (s_base.get("spill_elastic_layers") or 0) > 0
+                or base_live > 0
+                or base_direct_raw > 0
+            ),
             "baseline_live_slots": base_live,
             "post_live_slots": post_live,
             "baseline_direct_experts": base_direct_raw,
@@ -5273,8 +5980,6 @@ def _run_case(
             ]
             if manifest.get("qwen4_mmproj") is not None:
                 extra_args.extend(["--mmproj", str(manifest["qwen4_mmproj"])])
-            if float(collect_hardware_metadata().get("vram_gib") or 0.0) > 28.0:
-                extra_args.extend(["--vram-budget", "24gb"])
             pid_box: list[int] = []
             known_start: dict[int, int] = {}
             with managed_server(
@@ -5337,16 +6042,9 @@ def _run_case(
             "--kv-grow", "on",
             "--spill-mode", "auto",
         ]
-        plan_proc = subprocess.run(
-            [str(seppia_bin), "plan", str(manifest["qwen4_iq4xs"]), *extra_args, "--json"],
-            cwd=ROOT,
-            env=run_env,
-            capture_output=True,
-            text=True,
+        plan_doc = run_seppia_plan_json(
+            seppia_bin, manifest["qwen4_iq4xs"], extra_args, env=run_env, label="M8"
         )
-        if plan_proc.returncode != 0 or not plan_proc.stdout.strip():
-            raise RuntimeError(f"M8 seppia plan --json failed (rc={plan_proc.returncode}): {plan_proc.stderr[-300:]}")
-        plan_doc = json.loads(plan_proc.stdout)
         with managed_server(
             seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, env=run_env
         ) as (url, log_path):
@@ -5382,6 +6080,7 @@ def _run_case(
             "physical_vram_bytes": phys_vram,
             "tdr_or_304_crashes": tdr_crashes,
             "fitted_ctx_tokens": int(probe.get("fitted_ctx_tokens") or 0),
+            "plan_stats_parity_errors": check_plan_vs_stats_parity(plan_doc, initial_stats),
             "decode_graph": probe.get("decode_graph") or sstats["decode_graph"],
             "perf_warns": sorted(set([*(probe.get("perf_warns") or []), *sstats["perf_warns"]])),
         }
@@ -5956,7 +6655,7 @@ def build_multiarch_l0_plan(
     if errors:
         return [], errors
 
-    ordered = ("sm_89", "sm_86", "sm_120")
+    ordered = ("sm_89", "sm_86", "sm_120", "sm_121")
     plan: list[dict[str, Any]] = []
     for arch in ordered:
         raw = str(arch_specs.get(arch) or "").strip()
@@ -6059,7 +6758,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--baseline-dir",
         default=None,
-        help="Directory holding pinned v*_release_gate_<gpu_tag>_*.json baselines (default: $SEPPIA_BASELINE_DIR or /mnt/stash4t/seppia-bench-ledger)",
+        help="Directory holding pinned v*_release_gate_<gpu_tag>_*.json baselines (default: $SEPPIA_BASELINE_DIR)",
     )
     ap.add_argument(
         "--allow-no-baseline",
@@ -6105,6 +6804,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--l0-build-sm120",
         default=None,
         help="Optional build dir (or host:dir) for full ctest -L l0 execution on sm_120",
+    )
+    ap.add_argument(
+        "--l0-build-sm121",
+        default=None,
+        help="Optional build dir (or host:dir) for full ctest -L l0 execution on sm_121",
     )
     ap.add_argument(
         "--require-l0-multiarch",
@@ -6170,26 +6874,26 @@ def main(argv: list[str] | None = None) -> int:
     baseline_doc: dict[str, Any] | None = None
     baseline_path: Path | None = None
     hwm_doc: dict[str, Any] | None = None
-    base_dir_str = args.baseline_dir or os.environ.get("SEPPIA_BASELINE_DIR") or str(DEFAULT_BASELINE_DIR)
-    base_dir = Path(os.path.expanduser(os.path.expandvars(base_dir_str)))
+    base_dir = resolve_baseline_dir(args.baseline_dir)
     if args.compare_baseline:
         baseline_path = Path(args.compare_baseline)
         if not baseline_path.is_file():
             print(f"ERROR: baseline file not found: {baseline_path}", file=sys.stderr)
             return 2
     elif not args.dry_run and not args.truetok_only and tier in ("quick", "release"):
-        baseline_path = discover_latest_baseline(base_dir, hw_meta)
+        baseline_path = discover_latest_baseline(base_dir, hw_meta) if base_dir is not None else None
         if baseline_path is None:
             if not args.allow_no_baseline:
                 gpu_tag = detect_gpu_tag(hw_meta)
+                loc = str(base_dir) if base_dir is not None else "<unset; pass --baseline-dir or set $SEPPIA_BASELINE_DIR>"
                 print(
-                    f"ERROR: no previous-release baseline found for gpu_tag={gpu_tag!r} in {base_dir} "
-                    f"(expected v*_release_gate_{gpu_tag}_*.json); pass --compare-baseline PATH or "
-                    "--allow-no-baseline to bootstrap a new GPU",
+                    f"ERROR: no previous-release baseline found for gpu_tag={gpu_tag!r} in {loc} "
+                    f"(expected v*_release_gate_{gpu_tag}_*.json); pass --baseline-dir PATH, "
+                    "--compare-baseline PATH, or --allow-no-baseline to bootstrap a new GPU",
                     file=sys.stderr,
                 )
                 return 2
-            print(f"NOTE: no baseline found in {base_dir}; proceeding under --allow-no-baseline", file=sys.stderr)
+            print(f"NOTE: no baseline found in {base_dir or '<unset>'}; proceeding under --allow-no-baseline", file=sys.stderr)
         else:
             print(f"==> Auto-selected previous-release baseline: {baseline_path}", flush=True)
 
@@ -6230,13 +6934,13 @@ def main(argv: list[str] | None = None) -> int:
         hwm_dir = base_dir
         if not args.baseline_dir and baseline_path is not None and not os.environ.get("SEPPIA_BASELINE_DIR"):
             hwm_dir = baseline_path.parent
-        if gpu_tag != "unknown" and series_prefix is not None and hwm_dir.is_dir():
+        if gpu_tag != "unknown" and series_prefix is not None and hwm_dir is not None and hwm_dir.is_dir():
             try:
                 hwm_doc = discover_hwm_baseline(hwm_dir, gpu_tag, series_prefix)
             except ValueError as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 2
-            if hwm_doc is None and hwm_dir != base_dir and base_dir.is_dir():
+            if hwm_doc is None and base_dir is not None and hwm_dir != base_dir and base_dir.is_dir():
                 try:
                     hwm_doc = discover_hwm_baseline(base_dir, gpu_tag, series_prefix)
                 except ValueError as exc:
@@ -6273,6 +6977,7 @@ def main(argv: list[str] | None = None) -> int:
         "sm_89": args.l0_build_sm89 or "",
         "sm_86": args.l0_build_sm86 or "",
         "sm_120": args.l0_build_sm120 or "",
+        "sm_121": args.l0_build_sm121 or "",
     }
     l0_enabled = args.require_l0_multiarch or any(l0_specs.values())
     l0_plan: list[dict[str, Any]] = []
@@ -6359,7 +7064,9 @@ def main(argv: list[str] | None = None) -> int:
                 build_sha=build_sha,
                 tier=tier,
                 vram_gib=vram_gib,
+                gpu_cc=gpu_cc,
                 backing_tier=_case_backing(spec),
+                skip_parity_families=frozenset(p["family"] for p in tt_plans),
             )
             res["status"] = "RUN"
         except Exception as exc:  # noqa: BLE001
