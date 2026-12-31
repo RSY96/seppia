@@ -570,6 +570,45 @@ DFLASH2_WS_RE = re.compile(
     r"draft_ws=([0-9.]+)\s*MiB(?:,\s*commit_ws=([0-9.]+)\s*MiB)?(?:,\s*scratch=([0-9.]+)\s*MiB)?(?:,\s*heap=([0-9.]+)\s*MiB)?"
 )
 QUALITY_TRACKS = ("agentic_swe", "humanevalplus", "bfcl_v3", "ruler", "reasoning", "everyday")
+TRUETOK_FAST_SUITES = "multithread,ruler,humanevalplus,bfcl"
+TRUETOK_FAST_TRACKS = ("humanevalplus", "bfcl_v3", "ruler")
+TRUETOK_SOLO_TRACKS = ("humanevalplus", "bfcl_v3", "reasoning", "everyday")
+TRUETOK_QUALITY_5_TRACKS = ("agentic_swe", "humanevalplus", "bfcl_v3", "reasoning", "everyday")
+_GGUF_QUANTS: frozenset[str] = frozenset({"IQ4_XS", "Q4_K_XL", "Q4_K_M", "Q4_K", "Q8_0", "GGUF"})
+_QUANT_TOKENS: tuple[tuple[str, str], ...] = (
+    ("nvfp4", "NVFP4"), ("mxfp4", "MXFP4"), ("mxfp8", "MXFP8"), ("fp8", "FP8"), ("iq4_xs", "IQ4_XS"),
+    ("q4_k_xl", "Q4_K_XL"), ("q4_k_m", "Q4_K_M"), ("q4_k", "Q4_K"), ("q8_0", "Q8_0"), ("exl3", "EXL3"),
+)
+TRUETOK_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "qwen4": {
+        "slots": (
+            {"slot": "qwen4_nvfp4", "quant": "NVFP4", "min_vram": 28.0, "blackwell": True},
+            {"slot": "qwen4_iq4xs", "quant": "IQ4_XS"},
+            {"slot": "qwen4_nvfp4", "quant": "NVFP4"},
+        ),
+        "drafter_slot": "qwen4_dflash2",
+    },
+    "qwen36": {
+        "slots": ({"slot": "qwen36_fp8_or_nvfp4", "quant": "FP8"},),
+        "drafter_slot": "qwen36_dflash2",
+        "drafter_glob": "qwen3.6*dflash*",
+    },
+    "nemochonk": {
+        "slots": (
+            {"slot": "mistral5_mxfp4", "quant": "MXFP4", "min_vram": 28.0},
+            {"slot": "mistral5_q4kxl", "quant": "Q4_K_XL"},
+            {"slot": "mistral5_mxfp4", "quant": "MXFP4"},
+        ),
+    },
+    "muse_glimmer": {
+        "slots": ({"slot": "muse_glimmer_checkpoint", "quant": "NVFP4"},),
+        "drafter_slot": "muse_glimmer_dflash2",
+    },
+    "inkling2": {
+        "slots": ({"slot": "inkling2_q4km", "quant": "Q4_K_M"},),
+        "drafter_slot": "inkling2_dflash2",
+    },
+}
 WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
 LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
 VISION_PREFIX_SEGMENTS: frozenset[str] = frozenset(
@@ -2105,7 +2144,10 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
 
 
 def _baseline_errors(
-    baseline_doc: dict[str, Any], policy_override: dict[str, float] | None = None,
+    baseline_doc: dict[str, Any],
+    policy_override: dict[str, float] | None = None,
+    *,
+    allow_empty_cases: bool = False,
 ) -> list[str]:
     if not isinstance(baseline_doc, dict) or type(baseline_doc.get("schema_version")) is not int:
         return ["invalid baseline schema_version"]
@@ -2114,8 +2156,12 @@ def _baseline_errors(
     if baseline_doc.get("dry_run"):
         return ["baseline JSON was produced by --dry-run (refusing non-measured baseline)"]
     base_cases = baseline_doc.get("cases")
-    if not isinstance(base_cases, dict) or not base_cases:
+    if not isinstance(base_cases, dict):
         return ["baseline JSON missing non-empty 'cases' object"]
+    if not base_cases:
+        base_tt = baseline_doc.get("truetok_models")
+        if not (allow_empty_cases and isinstance(base_tt, dict) and base_tt):
+            return ["baseline JSON missing non-empty 'cases' object"]
     if any(not isinstance(cid, str) or not cid.strip() for cid in base_cases):
         return ["invalid baseline case ID"]
     policy = baseline_doc.get("ratchet_policy", {})
@@ -2340,17 +2386,7 @@ def _compare_row(
     if "truetok_core_score" in b:
         floors["truetok_core_score"] = b["truetok_core_score"] - pol["max_truetok_drop"]
     if "truetok_pass_rates" in b:
-        for key in ("truetok_manifest", "truetok_counts"):
-            if not b.get(key) or b[key] != cur.get(key):
-                failures.append(f"{cid}: different {key}")
-        for track in QUALITY_TRACKS:
-            old = b.get("truetok_pass_rates")
-            new = cur.get("truetok_pass_rates")
-            prev = _finite_num(old.get(track)) if isinstance(old, dict) else None
-            now = _finite_num(new.get(track)) if isinstance(new, dict) else None
-            if (prev is None or now is None or not 0 <= prev <= 1 or not 0 <= now <= 1 or
-                    now < prev - pol["max_truetok_drop"]):
-                failures.append(f"{cid}: invalid or regressed truetok {track} ({prev} -> {now})")
+        failures.extend(_compare_truetok_row(cid, b, cur, pol["max_truetok_drop"]))
     if "moe_slot_floor" in b:
         floors["moe_resident_slots"] = b["moe_slot_floor"]
     if cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
@@ -2430,7 +2466,7 @@ def discover_latest_baseline(
     seen: set[Path] = set()
     for pat in patterns:
         for path in baseline_dir.glob(pat):
-            if not path.is_file() or path in seen:
+            if not path.is_file() or path in seen or path.name.lower().endswith(".truetok.json"):
                 continue
             seen.add(path)
             try:
@@ -2546,7 +2582,7 @@ def discover_hwm_baseline(
 
     matched_docs: list[tuple[tuple[int, int, int], str, str, Path, dict[str, Any]]] = []
     for path in sorted(baseline_dir.glob("*.json")):
-        if not path.is_file():
+        if not path.is_file() or path.name.lower().endswith(".truetok.json"):
             continue
         if "_release_gate_" not in path.stem.lower():
             continue
@@ -3812,63 +3848,347 @@ def _run_batch_matrix_case(
     }
 
 
-def _quality_metrics(receipt: dict[str, Any], model: str, revision: str) -> dict[str, Any]:
-    engine = receipt["engine"]
-    target = receipt["model"]
-    if (engine["name"], engine["version"], engine["drafter"]) != ("seppia", revision, "dflash2"):
-        raise ValueError("truetok measured a different engine, revision or drafter")
-    if (target["name"], target["quant"], target["kv_dtype"]) != (model, "IQ4_XS", "int8"):
-        raise ValueError("truetok model or precision mismatch")
-    tracks = receipt["tracks"]
-    scores = {}
-    counts = {}
-    for key in QUALITY_TRACKS:
-        row = tracks[key]
-        total = row["total"]
-        solved = row["solved" if key == "agentic_swe" else "passed"]
-        if (row["status"] != "completed" or row["tier"] != "core" or
-                type(total) is not int or type(solved) is not int or
-                total <= 0 or not 0 <= solved <= total or
-                _finite_num(row["pass_pct"]) != round(100.0 * solved / total, 2)):
-            raise ValueError(f"truetok incomplete or inconsistent {key} results")
-        scores[key] = solved / total
-        counts[key] = total
-    perf = tracks["multithread"]
-    if perf["status"] != "completed" or any(
-            (_finite_num(perf[k]) or 0) <= 0 for k in ("c1_agg_tps", "c4_agg_tps")):
-        raise ValueError("truetok missing multithread results")
+def _match_quant_token(text: str) -> str | None:
+    probe = text.lower().replace("-", "_")
+    for tok, lbl in _QUANT_TOKENS:
+        if tok in probe:
+            return lbl
+    return None
+
+
+def _infer_quant_from_config(cfg_path: Path, *, allow_dtype_fallback: bool = True) -> str | None:
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    qc = next(
+        (cand for cand in (
+            cfg.get("quantization_config"),
+            cfg.get("quantization"),
+            text_cfg.get("quantization_config"),
+            text_cfg.get("quantization"),
+        ) if isinstance(cand, dict)),
+        None,
+    )
+    if isinstance(qc, dict):
+        for key in ("quant_algo", "format", "quant_method", "weights_dtype", "dtype"):
+            val = qc.get(key)
+            if isinstance(val, str) and (lbl := _match_quant_token(val)):
+                return lbl
+        qlayers = qc.get("quantized_layers")
+        if isinstance(qlayers, dict):
+            algos = [str(v.get("quant_algo") or "") for v in qlayers.values() if isinstance(v, dict)]
+            if lbl := _match_quant_token(" ".join(dict.fromkeys(algos))):
+                return lbl
+        groups = qc.get("config_groups")
+        if isinstance(groups, dict):
+            group_labels: list[str] = []
+            for grp in groups.values():
+                w = grp.get("weights") if isinstance(grp, dict) else None
+                if not isinstance(w, dict):
+                    continue
+                bits, wtype, gsize = w.get("num_bits"), str(w.get("type") or "").lower(), w.get("group_size")
+                if bits == 4 and "float" in wtype:
+                    group_labels.append("NVFP4" if gsize == 16 else ("MXFP4" if gsize == 32 else "FP4"))
+                elif bits == 8 and "float" in wtype:
+                    group_labels.append("FP8")
+                elif type(bits) is int and bits in (4, 8):
+                    group_labels.append(f"INT{bits}")
+            for pref in ("NVFP4", "MXFP4", "FP4", "FP8", "INT4", "INT8"):
+                if pref in group_labels:
+                    return pref
+        method = str(qc.get("quant_method") or "").strip().lower()
+        if method in ("awq", "gptq"):
+            return method.upper()
+        bits = qc.get("bits")
+        if type(bits) is int and bits in (4, 8):
+            return "FP8" if (bits == 8 and "fp" in method) else f"INT{bits}"
+    if not allow_dtype_fallback:
+        return None
+    raw_dtype = str(
+        cfg.get("torch_dtype") or cfg.get("dtype") or text_cfg.get("torch_dtype") or text_cfg.get("dtype") or ""
+    ).strip().lower()
+    if raw_dtype in ("bfloat16", "bf16"):
+        return "BF16"
+    if raw_dtype in ("float16", "fp16"):
+        return "FP16"
+    if raw_dtype in ("float32", "fp32"):
+        return "FP32"
+    if "float8" in raw_dtype or "fp8" in raw_dtype:
+        return "FP8"
+    return None
+
+
+def _infer_quant_label(path: Path, fallback: str = "GGUF") -> str:
+    if lbl := _match_quant_token(path.name):
+        return lbl
+    is_gguf = path.suffix.lower() == ".gguf"
+    if not is_gguf:
+        cfg_dir = path if path.is_dir() else (path.parent if path.suffix.lower() == ".safetensors" else None)
+        if cfg_dir is not None:
+            for fname, allow_dtype in (("config.json", False), ("hf_quant_config.json", False), ("config.json", True)):
+                cfg_path = cfg_dir / fname
+                if cfg_path.is_file() and (lbl := _infer_quant_from_config(cfg_path, allow_dtype_fallback=allow_dtype)):
+                    return lbl
+    if is_gguf or path.suffix.lower() == ".safetensors":
+        if lbl := _match_quant_token(path.parent.name):
+            return lbl
+    if not is_gguf and path.is_dir():
+        with contextlib.suppress(OSError):
+            entries = list(path.iterdir())
+            has_st = any(p.suffix.lower() == ".safetensors" for p in entries)
+            ggufs = [p for p in entries if p.suffix.lower() == ".gguf"]
+            if ggufs and not has_st:
+                for g in sorted(ggufs, key=lambda x: x.name):
+                    if lbl := _match_quant_token(g.name):
+                        return lbl
+                return fallback if fallback in _GGUF_QUANTS else "GGUF"
+    if is_gguf:
+        return fallback if fallback in _GGUF_QUANTS else "GGUF"
+    return fallback if (fallback and fallback not in _GGUF_QUANTS) else "BF16"
+
+
+def parse_truetok_models(
+    raw: str | None, *, tier: str, case_filter: list[str] | None = None, truetok_only: bool = False,
+) -> tuple[list[str], bool]:
+    valid = tuple(TRUETOK_MODEL_SPECS)
+    if raw is None:
+        return (list(valid), True) if (truetok_only or (tier == "release" and case_filter != ["E1_mem_leak_and_quality"])) else (["qwen4"], False)
+    tokens = [tok.strip().lower() for tok in raw.strip().split(",")]
+    if not raw.strip() or any(not tok for tok in tokens):
+        raise ValueError(f"invalid --truetok-models={raw!r}")
+    if "all" in tokens:
+        if len(tokens) > 1:
+            raise ValueError("cannot combine 'all' with specific model names in --truetok-models")
+        return list(valid), True
+    if unknown := [tok for tok in tokens if tok not in TRUETOK_MODEL_SPECS]:
+        raise ValueError(f"unknown --truetok-models: {', '.join(unknown)} (valid: {', '.join(valid)}, all)")
+    return list(dict.fromkeys(tokens)), False
+
+
+def resolve_truetok_plan(
+    family: str, manifest: dict[str, Path], *,
+    vram_gib: float = 0.0, cc: str = "", mode: str = "core", check_exists: bool = False,
+) -> dict[str, Any] | None:
+    if family not in TRUETOK_MODEL_SPECS or mode not in ("core", "fast"):
+        raise ValueError(f"invalid truetok family={family!r} or mode={mode!r}")
+    spec = TRUETOK_MODEL_SPECS[family]
+    cc_m = re.match(r"^sm_(\d+)", (cc or "").strip().lower())
+    is_bw = bool(cc_m and int(cc_m.group(1)) >= 100)
+    chosen, model_path = next(
+        ((e, manifest[e["slot"]]) for e in spec["slots"]
+         if (not e.get("blackwell") or is_bw) and vram_gib >= float(e.get("min_vram", 0.0))
+         and e["slot"] in manifest and (not check_exists or manifest[e["slot"]].exists())),
+        (None, None),
+    )
+    if chosen is None or model_path is None:
+        return None
+    quant = _infer_quant_label(model_path, chosen.get("quant", "GGUF"))
+    dpath = manifest.get(spec.get("drafter_slot", ""))
+    if dpath is not None and check_exists and not dpath.exists():
+        dpath = None
+    if dpath is None and spec.get("drafter_glob") and model_path.parent.is_dir():
+        with contextlib.suppress(OSError):
+            dpath = next((p for p in sorted(model_path.parent.iterdir(), key=lambda x: x.name)
+                          if p != model_path and (p.is_dir() or p.suffix == ".gguf")
+                          and fnmatch.fnmatch(p.name.lower(), spec["drafter_glob"])), None)
+    flags = ["--drafter-path", str(dpath)] if dpath is not None else []
     return {
-        "truetok_pass_rates": scores,
-        "truetok_counts": counts,
-        "truetok_manifest": receipt["eval_manifest_sha256"],
-        "truetok_receipt_sha256": receipt["receipt_sha256"],
+        "family": family, "slot": chosen["slot"], "model_path": model_path,
+        "drafter": "auto", "drafter_path": dpath, "quant": quant, "kv_dtype": "auto",
+        "flags": flags, "concurrencies": "1,4" if (mode == "fast" or vram_gib <= 25.0) else "1,4,8", "mode": mode,
     }
 
 
-def _run_quality(binary: Path, manifest: dict[str, Path], port: int,
-                 revision: str, output: Path) -> dict[str, Any]:
-    model_path = manifest["qwen4_iq4xs"]
-    flags = ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]),
-             "--quant", "kv=int8,draft=int8", "--ctx", "65536", "--max-batch", "auto"]
-    launch = _server_command(binary, model_path, flags, port)
-    with managed_server(binary, model_path, flags, port) as (url, _):
+def resolve_truetok_plans(
+    families: list[str], *, select_all: bool, manifest: dict[str, Path],
+    vram_gib: float = 0.0, cc: str = "", mode: str = "core", check_exists: bool = True,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    plans, errors = [], []
+    for fam in families:
+        plan = resolve_truetok_plan(fam, manifest, vram_gib=vram_gib, cc=cc, mode=mode, check_exists=check_exists)
+        if plan is not None:
+            plans.append(plan)
+        elif not select_all:
+            slots = ", ".join(dict.fromkeys(e["slot"] for e in TRUETOK_MODEL_SPECS[fam]["slots"]))
+            errors.append(f"truetok model {fam!r} missing checkpoint in manifest (slots: {slots})")
+    return plans, (errors or (["no truetok model families found in manifest"] if select_all and not plans else []))
+
+
+def build_truetok_eval_cmd(url: str, model: str, revision: str, launch: list[str], plan: dict[str, Any], output: Path) -> list[str]:
+    fast_args = ["--suites", TRUETOK_FAST_SUITES, "--humaneval-limit", "10", "--bfcl-limit", "15"] if plan["mode"] == "fast" else []
+    return [
+        "truetok", "eval", "--url", f"{url}/v1", "--model", model, "--engine", "seppia",
+        "--engine-version", revision, "--engine-repo", "https://github.com/sfumato-ai/seppia",
+        "--launch-cmd", shlex.join(launch), "--drafter", plan["drafter"], "--quant", plan["quant"],
+        "--kv-dtype", plan["kv_dtype"], "--tier", "core", "--contexts", "32768",
+        "--concurrencies", plan["concurrencies"], *fast_args, "--out", str(output),
+    ]
+
+
+def _extract_live_truetok_config(stats: dict[str, Any]) -> tuple[str, str]:
+    kv_obj = stats.get("kv")
+    raw_kv = kv_obj.get("format") if isinstance(kv_obj, dict) else stats.get("kv_format")
+    kv_dtype = str(raw_kv or "").strip().lower() or "auto"
+    draft_obj = stats.get("drafter")
+    raw_draft = draft_obj.get("kind") if isinstance(draft_obj, dict) else (draft_obj if isinstance(draft_obj, str) else None)
+    drafter = str(raw_draft or "").strip().lower() or "auto"
+    return kv_dtype, drafter
+
+
+def _quality_metrics(
+    receipt: dict[str, Any], model: str, revision: str, *,
+    expected_quant: str | None = None, expected_kv_dtype: str | None = None,
+    expected_drafter: str | None = None, mode: str = "core", require_c8: bool = False,
+) -> dict[str, Any]:
+    if mode not in ("core", "fast"):
+        raise ValueError(f"unsupported truetok mode: {mode!r}")
+    engine, target = receipt["engine"], receipt["model"]
+    drafter = str(engine.get("drafter") or "").strip()
+    if engine["name"] != "seppia" or engine["version"] != revision or not drafter or (expected_drafter and drafter != expected_drafter):
+        raise ValueError("truetok measured a different engine, revision or drafter")
+    quant, kv_dtype = str(target.get("quant") or "").strip(), str(target.get("kv_dtype") or "").strip()
+    if target["name"] != model or not quant or not kv_dtype or (expected_quant and quant != expected_quant) or (expected_kv_dtype and kv_dtype != expected_kv_dtype):
+        raise ValueError("truetok model or precision mismatch")
+    tracks, scores, counts = receipt["tracks"], {}, {}
+    for key in (QUALITY_TRACKS if mode == "core" else TRUETOK_FAST_TRACKS):
+        row = tracks[key]
+        total, solved = row["total"], row["solved" if key == "agentic_swe" else "passed"]
+        if (row["status"] != "completed" or row["tier"] != "core" or type(total) is not int or type(solved) is not int
+                or total <= 0 or not 0 <= solved <= total or _finite_num(row["pass_pct"]) != round(100.0 * solved / total, 2)):
+            raise ValueError(f"truetok incomplete or inconsistent {key} results")
+        scores[key], counts[key] = solved / total, total
+    perf = tracks["multithread"]
+    req_mt = ("c1_agg_tps", "c4_agg_tps", "c8_agg_tps") if require_c8 else ("c1_agg_tps", "c4_agg_tps")
+    if perf["status"] != "completed" or any((_finite_num(perf.get(k)) or 0) <= 0 for k in req_mt):
+        raise ValueError("truetok missing multithread results")
+    solo = [v for k in TRUETOK_SOLO_TRACKS if isinstance(tracks.get(k), dict) and (v := _finite_num(tracks[k].get("median_decode_tps"))) and v > 0]
+    ruler = tracks.get("ruler") if isinstance(tracks.get("ruler"), dict) else {}
+    prefill, ttft = _finite_num(ruler.get("median_cold_prefill_tps")), _finite_num(ruler.get("median_warm_next_turn_ttft_ms"))
+    c1, c4, c8 = (_finite_num(perf.get(k)) for k in ("c1_agg_tps", "c4_agg_tps", "c8_agg_tps"))
+    q_keys = [k for k in TRUETOK_QUALITY_5_TRACKS if k in scores] or list(scores)
+    return {
+        "truetok_pass_rates": scores, "truetok_counts": counts,
+        "truetok_manifest": receipt["eval_manifest_sha256"], "truetok_receipt_sha256": receipt["receipt_sha256"],
+        "truetok_mode": mode, "truetok_quality_pct": round(100.0 * sum(scores[k] for k in q_keys) / len(q_keys), 2),
+        "kv_dtype": kv_dtype, "drafter": drafter,
+        "solo_decode_tps": round(sum(solo) / len(solo), 2) if solo else None,
+        "cold_prefill_tps": round(prefill, 2) if prefill and prefill > 0 else None,
+        "warm_ttft_ms": round(ttft, 2) if ttft is not None and ttft >= 0 else None,
+        "c1_agg_tps": round(c1, 2) if c1 and c1 > 0 else None,
+        "c4_agg_tps": round(c4, 2) if c4 and c4 > 0 else None,
+        "c8_agg_tps": round(c8, 2) if c8 and c8 > 0 else None,
+    }
+
+
+def _run_quality(
+    binary: Path, manifest: dict[str, Path], port: int, revision: str, output: Path, *,
+    family: str = "qwen4", vram_gib: float = 0.0, cc: str = "", mode: str = "core", check_exists: bool = False,
+) -> dict[str, Any]:
+    plan = resolve_truetok_plan(family, manifest, vram_gib=vram_gib, cc=cc, mode=mode, check_exists=check_exists)
+    if plan is None:
+        raise ValueError(f"missing manifest checkpoint for truetok model family {family!r}")
+    launch = _server_command(binary, plan["model_path"], plan["flags"], port)
+    with managed_server(binary, plan["model_path"], plan["flags"], port) as (url, _):
         stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-        model = stats["model"]
-        draft = stats["drafter"]
-        if (not model or stats["kv"]["format"] != "int8" or
-                draft["kind"] not in ("dflash2", "hybrid") or
-                "dflash2" not in draft["label"].lower() or "int8" not in draft["label"].lower()):
-            raise ValueError("truetok server configuration does not match the quality case")
-        subprocess.run(
-            ["truetok", "eval", "--url", f"{url}/v1", "--model", model, "--engine", "seppia",
-             "--engine-version", revision, "--engine-repo", "https://github.com/sfumato-ai/seppia",
-             "--launch-cmd", shlex.join(launch), "--drafter", "dflash2", "--quant", "IQ4_XS",
-             "--kv-dtype", "int8", "--tier", "core", "--contexts", "32768",
-             "--concurrencies", "1,4", "--out", str(output)],
-            cwd=ROOT, check=True,
-        )
+        model = str(stats.get("model") or "").strip()
+        if not model:
+            raise ValueError("truetok server /v1/stats missing model id")
+        live_kv, live_drafter = _extract_live_truetok_config(stats)
+        live_plan = {**plan, "kv_dtype": live_kv, "drafter": live_drafter}
+        print(f"    [truetok:{family}] live /v1/stats: model={model} kv={live_kv} drafter={live_drafter}", flush=True)
+        subprocess.run(build_truetok_eval_cmd(url, model, revision, launch, live_plan, output), cwd=ROOT, check=True)
     subprocess.run(["truetok", "verify", str(output)], cwd=ROOT, check=True)
-    return _quality_metrics(json.loads(output.read_text(encoding="utf-8")), model, revision)
+    return _quality_metrics(
+        json.loads(output.read_text(encoding="utf-8")), model, revision,
+        expected_quant=live_plan["quant"],
+        expected_kv_dtype=None if live_kv == "auto" else live_kv,
+        expected_drafter=None if live_drafter == "auto" else live_drafter,
+        mode=mode, require_c8="8" in live_plan["concurrencies"].split(","),
+    )
+
+
+def format_truetok_summary_table(truetok_models: dict[str, dict[str, Any]]) -> str:
+    lines = ["| Model | Quant | Mode | Quality | Solo | Prefill | Cache TTFT | C=4 | C=8 | Status |", "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"]
+    for fam, row in truetok_models.items():
+        q, solo, pre, ttft, c4, c8 = (_finite_num(row.get(k)) for k in ("truetok_quality_pct", "solo_decode_tps", "cold_prefill_tps", "warm_ttft_ms", "c4_agg_tps", "c8_agg_tps"))
+        st = "PASS" if row.get("status") == "RUN" and row.get("truetok_pass_rates") else str(row.get("status") or "FAIL")
+        quant, mode = row.get("quant") or "-", row.get("mode") or row.get("truetok_mode") or "-"
+        cells = " | ".join((f"{q:.1f}%" if q is not None else "-", f"{solo:.1f}" if solo is not None else "-", f"{pre:,.0f}" if pre is not None else "-", f"{ttft:.1f} ms" if ttft is not None else "-", f"{c4:,.1f}" if c4 is not None else "-", f"{c8:,.1f}" if c8 is not None else "-"))
+        lines.append(f"| `{fam}` | `{quant}` | `{mode}` | {cells} | {st} |")
+    return "\n".join(lines)
+
+
+def _compare_truetok_row(label: str, b: dict[str, Any], cur: dict[str, Any], max_drop: float) -> list[str]:
+    failures = [f"{label}: different {k}" for k in ("truetok_manifest", "truetok_counts") if not b.get(k) or b[k] != cur.get(k)]
+    old_r, new_r = b.get("truetok_pass_rates"), cur.get("truetok_pass_rates")
+    for track in QUALITY_TRACKS:
+        prev = _finite_num(old_r.get(track)) if isinstance(old_r, dict) else None
+        now = _finite_num(new_r.get(track)) if isinstance(new_r, dict) else None
+        if prev is None or now is None or not 0 <= prev <= 1 or not 0 <= now <= 1 or now < prev - max_drop:
+            failures.append(f"{label}: invalid or regressed truetok {track} ({prev} -> {now})")
+    return failures
+
+
+def _baseline_truetok_models(baseline_doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    models = baseline_doc.get("truetok_models")
+    if isinstance(models, dict) and any(isinstance(v, dict) and v.get("truetok_pass_rates") for v in models.values()):
+        return models
+    cases = baseline_doc.get("cases")
+    e1 = cases.get("E1_mem_leak_and_quality") if isinstance(cases, dict) else None
+    if isinstance(e1, dict) and e1.get("truetok_pass_rates"):
+        return {"qwen4": e1}
+    return {}
+
+
+def compare_truetok_models(
+    current: dict[str, dict[str, Any]], baseline: dict[str, dict[str, Any]],
+    policy: dict[str, float], *, require_all: bool = False,
+) -> list[str]:
+    failures, max_drop = [], float(policy.get("max_truetok_drop", DEFAULT_RATCHET_POLICY["max_truetok_drop"]))
+    for fam, b in baseline.items():
+        if not isinstance(b, dict) or not b.get("truetok_pass_rates"):
+            continue
+        cur = current.get(fam)
+        if not isinstance(cur, dict):
+            if require_all:
+                failures.append(f"truetok[{fam}]: present in baseline but missing from current run")
+        elif (cur.get("mode") or cur.get("truetok_mode")) != "fast":
+            failures.extend(_compare_truetok_row(f"truetok[{fam}]", b, cur, max_drop))
+    return failures
+
+
+def _truetok_meta(plan: dict[str, Any], receipt_path: Path | None = None) -> dict[str, Any]:
+    meta = {k: plan[k] for k in ("quant", "kv_dtype", "drafter", "mode", "concurrencies")}
+    meta["model_slot"] = plan["slot"]
+    if receipt_path is not None:
+        meta["receipt_path"] = str(receipt_path)
+    return meta
+
+
+def _run_truetok_sweep(
+    plans: list[dict[str, Any]], *, binary: Path, manifest: dict[str, Path], port: int,
+    build_sha: str, vram_gib: float, gpu_cc: str, base_out: Path | None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    out, errs = {}, []
+    for plan in plans:
+        fam = plan["family"]
+        model_out = base_out.with_suffix(f".{fam}.truetok.json") if base_out else None
+        meta = _truetok_meta(plan, model_out)
+        print(f"==> [truetok:{fam}] {plan['quant']} mode={plan['mode']} flags={shlex.join(plan['flags']) or '(default)'}", flush=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"seppia_tt_{fam}_") as tt_tmp:
+                out_file = model_out or Path(tt_tmp) / f"{fam}.truetok.json"
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                metrics = _run_quality(binary, manifest, port, build_sha, out_file, family=fam, vram_gib=vram_gib, cc=gpu_cc, mode=plan["mode"], check_exists=True)
+            out[fam] = {"status": "RUN", **meta, **metrics}
+        except Exception as exc:  # noqa: BLE001
+            out[fam] = {"status": "ERROR", "error": str(exc), **meta}
+            errs.append(f"truetok[{fam}]: {exc}")
+    return out, errs
 
 
 def _run_case(
@@ -3878,9 +4198,8 @@ def _run_case(
     manifest: dict[str, Path],
     port: int,
     with_nsys: bool,
-    with_truetok: bool,
+    with_truetok: bool = False,
     build_sha: str = "unknown",
-    quality_out: Path | None = None,
     check_growth: bool = False,
     tier: str = "release",
     vram_gib: float = 0.0,
@@ -4312,11 +4631,7 @@ def _run_case(
                 out["reference_oracle"] = val["reference_oracle"]
                 out["perf_warns"].extend(val.get("perf_warns", []))
             if with_truetok:
-                path = Path(tmp_s) / "truetok-core.json"
-                out.update(_run_quality(seppia_bin, manifest, port, build_sha, path))
-                if quality_out:
-                    quality_out.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(path, quality_out)
+                raise ValueError("truetok evaluation runs via _run_truetok_sweep, not inside _run_case")
             if with_nsys:
                 trace_prefix = Path(tmp_s) / "e1_nsys"
                 nsys_env = dict(os.environ)
@@ -5594,6 +5909,7 @@ def build_receipt(
     slot_backing: dict[str, dict[str, Any]] | None = None,
     hardware: dict[str, Any] | None = None,
     hwm_reset_reason: str | None = None,
+    truetok_models: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     hw = dict(hardware) if hardware is not None else collect_hardware_metadata()
     hw["backing_tier"] = backing_tier or "unknown"
@@ -5613,6 +5929,8 @@ def build_receipt(
     }
     if hwm_reset_reason is not None:
         receipt["hwm_reset_reason"] = hwm_reset_reason
+    if truetok_models is not None:
+        receipt["truetok_models"] = truetok_models
     return receipt
 
 
@@ -5727,7 +6045,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Seppia Tier-3 pairwise real-weights pre-tag GPU gate")
     ap.add_argument("--bin", required=True, help="Path to seppia binary")
     ap.add_argument("--manifest", required=True, help="JSON mapping logical model slots to local paths")
-    ap.add_argument("--tier", choices=("quick", "pr", "release"), default="release")
+    ap.add_argument("--tier", choices=("quick", "pr", "release"), default=None)
     ap.add_argument(
         "--allow-missing",
         action="store_true",
@@ -5758,8 +6076,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--port", type=int, default=18080, help="Loopback port for seppia serve cases")
     ap.add_argument("--cases", default=None, help="Optional comma-separated subset of case IDs")
     ap.add_argument("--with-nsys", action="store_true", help="Enable check_nsys_budget.py in E1")
-    ap.add_argument("--with-truetok", action="store_true", help="Enable truetok --tier core in E1")
+    ap.add_argument("--with-truetok", action="store_true", help="Enable sealed truetok evaluation")
     ap.add_argument("--require-truetok", action="store_true", help="Fail closed if truetok is unavailable")
+    ap.add_argument("--truetok-models", default=None, help="Comma-separated families (qwen4,qwen36,nemochonk,muse_glimmer,inkling2) or 'all'")
+    ap.add_argument("--truetok-mode", choices=("core", "fast"), default="core", help="Truetok profile: 'core' or 'fast'")
+    ap.add_argument("--truetok-only", action="store_true", help="Run only the requested --truetok-models sweep")
     ap.add_argument(
         "--ledger-row",
         action="store_true",
@@ -5818,12 +6139,28 @@ def main(argv: list[str] | None = None) -> int:
     runner_sha = current_git_sha()
     build_sha = args.build_sha or runner_sha
     before_digest = binary_digest(seppia_bin) if not args.dry_run else None
+    tier = args.tier or ("quick" if args.truetok_only else "release")
+    if args.truetok_mode == "fast" and tier == "release":
+        print("ERROR: --truetok-mode fast is forbidden with --tier release", file=sys.stderr)
+        return 2
+    if args.truetok_only and args.cases:
+        print("ERROR: --truetok-only cannot be combined with --cases", file=sys.stderr)
+        return 2
     case_filter = args.cases.split(",") if args.cases else None
-    full_release = (args.tier == "release" and case_filter is None)
+    full_release = (tier == "release" and case_filter is None and not args.truetok_only)
     effective_require_truetok = bool(args.require_truetok or full_release)
-    effective_with_truetok = bool(args.with_truetok or effective_require_truetok)
-    if effective_require_truetok and not args.dry_run and not shutil.which("truetok"):
-        print("ERROR: truetok is required for --tier release / --require-truetok but 'truetok' is not in PATH", file=sys.stderr)
+    effective_with_truetok = bool(
+        args.with_truetok or effective_require_truetok or args.truetok_only or args.truetok_models is not None
+    )
+    try:
+        tt_families, tt_select_all = parse_truetok_models(
+            args.truetok_models, tier=tier, case_filter=case_filter, truetok_only=args.truetok_only,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if effective_with_truetok and not args.dry_run and not shutil.which("truetok"):
+        print("ERROR: truetok is required for --tier release / --with-truetok / --require-truetok but 'truetok' is not in PATH", file=sys.stderr)
         return 2
     if args.with_nsys and not args.dry_run and not shutil.which("nsys") and not Path("/usr/local/cuda/bin/nsys").is_file():
         print("ERROR: --with-nsys set but 'nsys' is not installed", file=sys.stderr)
@@ -5840,7 +6177,7 @@ def main(argv: list[str] | None = None) -> int:
         if not baseline_path.is_file():
             print(f"ERROR: baseline file not found: {baseline_path}", file=sys.stderr)
             return 2
-    elif not args.dry_run and args.tier in ("quick", "release"):
+    elif not args.dry_run and not args.truetok_only and tier in ("quick", "release"):
         baseline_path = discover_latest_baseline(base_dir, hw_meta)
         if baseline_path is None:
             if not args.allow_no_baseline:
@@ -5863,7 +6200,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: invalid baseline JSON ({baseline_path}): {exc}", file=sys.stderr)
             return 2
 
-        errors = _baseline_errors(baseline_doc)
+        errors = _baseline_errors(baseline_doc, allow_empty_cases=bool(args.truetok_only))
         if errors:
             print(f"ERROR: {errors[0]}", file=sys.stderr)
             return 2
@@ -5881,8 +6218,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: baseline {key} mismatch", file=sys.stderr)
                 return 2
 
-    if not args.dry_run and not args.allow_no_baseline and (
-        args.baseline_dir is not None or args.tier in ("quick", "release")
+    if not args.dry_run and not args.truetok_only and not args.allow_no_baseline and (
+        args.baseline_dir is not None or tier in ("quick", "release")
     ):
         gpu_tag = detect_gpu_tag(hw_meta)
         series_prefix = extract_series_prefix(args.tag) or (
@@ -5912,29 +6249,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: invalid manifest ({manifest_path}): {exc}", file=sys.stderr)
         return 2
 
-    selected = select_cases(args.tier, case_filter)
-    if not selected:
-        print("ERROR: 0 cases selected", file=sys.stderr)
-        return 2
-
-    if not args.dry_run and effective_with_truetok:
-        if not any(spec["id"] == "E1_mem_leak_and_quality" for spec in selected):
-            print("ERROR: truetok requires selection of E1_mem_leak_and_quality", file=sys.stderr)
+    if args.truetok_only:
+        selected, runnable, skipped = [], [], {}
+    else:
+        selected = select_cases(tier, case_filter)
+        if not selected:
+            print("ERROR: 0 cases selected", file=sys.stderr)
             return 2
-        if not shutil.which("truetok"):
-            print("ERROR: truetok is not on PATH", file=sys.stderr)
+        runnable, skipped, config_errors = validate_manifest_for_cases(manifest, selected, tier=tier, allow_missing=args.allow_missing, check_exists=True)
+        if config_errors:
+            print("\n".join(f"ERROR: {e}" for e in config_errors), file=sys.stderr)
             return 2
-
-    runnable, skipped, config_errors = validate_manifest_for_cases(
-        manifest,
-        selected,
-        tier=args.tier,
-        allow_missing=args.allow_missing,
-        check_exists=True,
+    vram_gib, gpu_cc = float(hw_meta.get("vram_gib") or 0.0), str(hw_meta.get("cc") or "")
+    tt_plans, tt_errs = (
+        resolve_truetok_plans(tt_families, select_all=tt_select_all, manifest=manifest, vram_gib=vram_gib, cc=gpu_cc, mode=args.truetok_mode, check_exists=True)
+        if effective_with_truetok else ([], [])
     )
-    if config_errors:
-        for err in config_errors:
-            print(f"ERROR: {err}", file=sys.stderr)
+    if tt_errs:
+        print("\n".join(f"ERROR: {e}" for e in tt_errs), file=sys.stderr)
         return 2
 
     l0_specs = {
@@ -5951,7 +6283,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: {err}", file=sys.stderr)
             return 2
 
-    overall_backing, slot_backing = detect_manifest_backing(manifest, runnable)
+    overall_backing, slot_backing = detect_manifest_backing(
+        manifest, runnable or [{"required_slots": (p["slot"],)} for p in tt_plans]
+    )
 
     def _case_backing(spec: dict[str, Any]) -> str:
         tiers = [slot_backing[s]["tier"] for s in spec.get("required_slots", ()) if s in slot_backing]
@@ -5962,6 +6296,7 @@ def main(argv: list[str] | None = None) -> int:
         cases_out[cid] = {"status": "SKIPPED", "reason": reason}
 
     failures: list[str] = []
+    tt_models_out: dict[str, dict[str, Any]] | None = None
     if args.dry_run:
         for spec in runnable:
             cases_out[spec["id"]] = {
@@ -5972,16 +6307,20 @@ def main(argv: list[str] | None = None) -> int:
             }
         if l0_plan:
             cases_out["L0_multiarch_ctest"] = run_multiarch_l0_suite(l0_plan, dry_run=True)
+        if tt_plans:
+            tt_models_out = {p["family"]: {"status": "PLANNED", **_truetok_meta(p)} for p in tt_plans}
+            print("\n" + format_truetok_summary_table(tt_models_out))
         receipt = build_receipt(
             tag=args.tag,
             hardware=hw_meta,
-            tier=args.tier,
+            tier=tier,
             dry_run=True,
             cases=cases_out,
             failures=[],
             backing_tier=overall_backing,
             slot_backing=slot_backing,
             hwm_reset_reason=hwm_reset_reason,
+            truetok_models=tt_models_out,
         )
         if args.out:
             p = Path(args.out)
@@ -5990,9 +6329,11 @@ def main(argv: list[str] | None = None) -> int:
         _emit_ledger(args, receipt)
         print(
             f"RELEASE GATE DRY-RUN OK: {len(runnable)} planned, {len(skipped)} skipped "
-            f"(tier={args.tier}, backing={overall_backing})"
+            f"(tier={tier}, backing={overall_backing})"
         )
         return 0
+
+    base_out = Path(args.out or args.record_baseline).resolve() if (args.out or args.record_baseline) else None
 
     executed_count = 0
     for spec in runnable:
@@ -6013,13 +6354,11 @@ def main(argv: list[str] | None = None) -> int:
                 manifest=manifest,
                 port=args.port,
                 with_nsys=args.with_nsys,
-                with_truetok=effective_with_truetok,
-                check_growth=args.tier == "release",
+                with_truetok=False,
+                check_growth=tier == "release",
                 build_sha=build_sha,
-                quality_out=(Path(args.out or args.record_baseline).resolve().with_suffix(".truetok.json")
-                             if args.out or args.record_baseline else None),
-                tier=args.tier,
-                vram_gib=float(hw_meta.get("vram_gib") or 0.0),
+                tier=tier,
+                vram_gib=vram_gib,
                 backing_tier=_case_backing(spec),
             )
             res["status"] = "RUN"
@@ -6033,7 +6372,21 @@ def main(argv: list[str] | None = None) -> int:
         for cf in case_fails:
             print(f"       - {cf}", flush=True)
 
-    if executed_count == 0 and not l0_plan:
+    if tt_plans:
+        tt_models_out, tt_run_errs = _run_truetok_sweep(
+            tt_plans, binary=seppia_bin, manifest=manifest, port=args.port,
+            build_sha=build_sha, vram_gib=vram_gib, gpu_cc=gpu_cc, base_out=base_out,
+        )
+        failures.extend(tt_run_errs)
+        print("\n" + format_truetok_summary_table(tt_models_out), flush=True)
+        e1, q4 = cases_out.get("E1_mem_leak_and_quality"), tt_models_out.get("qwen4")
+        if (isinstance(e1, dict) and e1.get("status") == "RUN" and isinstance(q4, dict)
+                and q4.get("mode") == "core" and q4.get("truetok_pass_rates")):
+            e1.update({k: v for k, v in q4.items() if k.startswith("truetok_") or k.endswith(("_tps", "_ttft_ms")) or k in ("kv_dtype", "drafter")})
+            if base_out and base_out.with_suffix(".qwen4.truetok.json").is_file():
+                shutil.copyfile(base_out.with_suffix(".qwen4.truetok.json"), base_out.with_suffix(".truetok.json"))
+
+    if executed_count == 0 and not l0_plan and not tt_plans:
         if case_filter is not None:
             failures.append(
                 f"explicit --cases ({args.cases}) executed 0 cases (all selected cases were skipped)"
@@ -6052,7 +6405,7 @@ def main(argv: list[str] | None = None) -> int:
         failures.extend(l0_fails)
         print(f"    -> {'PASS' if not l0_fails else 'FAIL'} ({len(l0_fails)} floor issues)", flush=True)
 
-    if baseline_doc is not None or hwm_doc is not None:
+    if (baseline_doc is not None or hwm_doc is not None) and cases_out:
         if baseline_doc is not None:
             for cid, row in cases_out.items():
                 prior = baseline_doc["cases"].get(cid)
@@ -6065,7 +6418,7 @@ def main(argv: list[str] | None = None) -> int:
                     if key in row and key not in prior:
                         print(f"NOTE: {cid} baseline lacks {key}, unverified", file=sys.stderr)
         print("\n" + format_baseline_comparison_table(cases_out, baseline_doc, hwm_doc=hwm_doc), flush=True)
-        require_all = (args.tier == "release" and case_filter is None)
+        require_all = (tier == "release" and case_filter is None)
         failures.extend(
             compare_against_baselines(
                 cases_out,
@@ -6076,25 +6429,50 @@ def main(argv: list[str] | None = None) -> int:
                 require_baseline_truetok=effective_require_truetok,
             )
         )
+    if baseline_doc is not None and tt_models_out:
+        base_tt = baseline_doc.get("truetok_models")
+        has_base_tt = isinstance(base_tt, dict) and any(
+            isinstance(v, dict) and v.get("truetok_pass_rates") for v in base_tt.values()
+        )
+        e1_compared = (
+            isinstance(cases_out.get("E1_mem_leak_and_quality"), dict)
+            and cases_out["E1_mem_leak_and_quality"].get("status") == "RUN"
+            and isinstance(baseline_doc.get("cases"), dict)
+            and "E1_mem_leak_and_quality" in baseline_doc["cases"]
+        )
+        if has_base_tt:
+            failures.extend(compare_truetok_models(
+                tt_models_out, base_tt, merge_ratchet_policy(baseline_doc.get("ratchet_policy")),
+                require_all=full_release,
+            ))
+        elif not e1_compared:
+            legacy_tt = _baseline_truetok_models(baseline_doc)
+            if legacy_tt:
+                failures.extend(compare_truetok_models(
+                    tt_models_out, legacy_tt, merge_ratchet_policy(baseline_doc.get("ratchet_policy")),
+                    require_all=False,
+                ))
+            elif effective_require_truetok:
+                failures.append("truetok: baseline missing truetok_models / E1 truetok_pass_rates")
 
     if not seppia_bin.is_file() or binary_digest(seppia_bin) != before_digest:
         failures.append("release binary changed during measurement")
     if not args.build_sha and current_git_sha() != runner_sha:
         failures.append("source revision changed during measurement")
-    if effective_with_truetok and not cases_out.get(
-            "E1_mem_leak_and_quality", {}).get("truetok_pass_rates"):
+    if effective_with_truetok and (not tt_models_out or any(not m.get("truetok_pass_rates") for m in tt_models_out.values())):
         failures.append("missing verified truetok results")
 
     receipt = build_receipt(
         tag=args.tag,
         hardware=hw_meta,
-        tier=args.tier,
+        tier=tier,
         dry_run=False,
         cases=cases_out,
         failures=failures,
         backing_tier=overall_backing,
         slot_backing=slot_backing,
         hwm_reset_reason=hwm_reset_reason,
+        truetok_models=tt_models_out,
     )
     receipt.update(git_sha=build_sha, runner_sha=runner_sha, binary_sha256=before_digest,
                    revision_source="declared" if args.build_sha else "checkout")
