@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cli/history.h"
 #include "cli/sfumato_ui.h"
 #include "core/os.h"
 #include "seppia/gpu.h"
@@ -81,15 +82,37 @@ struct ModelReport {
     std::string ple_env;
 };
 
+struct CorpusReport {
+    std::filesystem::path path;
+    bool exists = false;
+    uint64_t tokens = 0;
+    uint64_t entries = 0;
+    std::string error;
+
+    bool present() const noexcept { return !path.empty(); }
+    bool ok() const noexcept { return present() && error.empty(); }
+};
+
 struct HistoryReport {
     std::filesystem::path opencode_dir;
+    history::OpencodeSchema opencode_schema = history::OpencodeSchema::none;
     bool has_opencode_db = false;
     bool has_opencode_storage = false;
-    bool sqlite_ok = false;
+    std::string opencode_error;
+
     std::filesystem::path claude_dir;
     bool has_claude = false;
-    std::filesystem::path suffix_corpus_env;
-    bool has_suffix_corpus_env = false;
+    std::string claude_error;
+
+    CorpusReport suffix_corpus_env;
+    CorpusReport default_suffix_corpus;
+
+    bool opencode_ok() const noexcept { return opencode_error.empty(); }
+    bool claude_ok() const noexcept { return claude_error.empty(); }
+    bool is_healthy() const noexcept {
+        return opencode_error.empty() && claude_error.empty() &&
+               suffix_corpus_env.error.empty() && default_suffix_corpus.error.empty();
+    }
 };
 
 struct Report {
@@ -216,19 +239,45 @@ inline nlohmann::ordered_json caches_report_json(const std::vector<CacheEntry>& 
     return out;
 }
 
-inline nlohmann::ordered_json history_report_json(const HistoryReport& h) {
+inline nlohmann::ordered_json corpus_report_json(const CorpusReport& c, bool include_exists) {
     nlohmann::ordered_json out = {
-        {"opencode", {{"dir", os::path_utf8(h.opencode_dir)},
-                      {"db", h.has_opencode_db},
-                      {"storage", h.has_opencode_storage},
-                      {"sqlite", h.sqlite_ok}}},
-        {"claude", {{"dir", os::path_utf8(h.claude_dir)}, {"exists", h.has_claude}}},
+        {"path", os::path_utf8(c.path)},
+        {"ok", c.ok()},
     };
-    if (!h.suffix_corpus_env.empty()) {
-        out["suffix_corpus_env"] = {
-            {"path", os::path_utf8(h.suffix_corpus_env)},
-            {"exists", h.has_suffix_corpus_env},
-        };
+    if (include_exists) out["exists"] = c.exists;
+    out["tokens"] = c.tokens;
+    out["entries"] = c.entries;
+    if (!c.error.empty()) out["error"] = c.error;
+    return out;
+}
+
+inline nlohmann::ordered_json history_report_json(const HistoryReport& h) {
+    nlohmann::ordered_json oc = {
+        {"dir", os::path_utf8(h.opencode_dir)},
+        {"ok", h.opencode_ok()},
+        {"schema", std::string(history::name_of(h.opencode_schema))},
+        {"db", h.has_opencode_db},
+        {"storage", h.has_opencode_storage},
+    };
+    if (!h.opencode_error.empty()) oc["error"] = h.opencode_error;
+
+    nlohmann::ordered_json cl = {
+        {"dir", os::path_utf8(h.claude_dir)},
+        {"ok", h.claude_ok()},
+        {"exists", h.has_claude},
+    };
+    if (!h.claude_error.empty()) cl["error"] = h.claude_error;
+
+    nlohmann::ordered_json out = {
+        {"ok", h.is_healthy()},
+        {"opencode", std::move(oc)},
+        {"claude", std::move(cl)},
+    };
+    if (h.suffix_corpus_env.present()) {
+        out["suffix_corpus_env"] = corpus_report_json(h.suffix_corpus_env, true);
+    }
+    if (h.default_suffix_corpus.present()) {
+        out["default_suffix_corpus"] = corpus_report_json(h.default_suffix_corpus, false);
     }
     return out;
 }
@@ -325,23 +374,33 @@ inline std::string format_cache_value(const CacheEntry& c, std::string_view sep)
     return out;
 }
 
+inline void append_corpus_text(std::string& out, std::string_view sep, std::string_view label,
+                               const CorpusReport& c) {
+    if (!c.present()) return;
+    out += sep;
+    out += label;
+    out += os::path_utf8(c.path);
+    out += c.error.empty() ? (" (ok, " + std::to_string(c.tokens) + " tok)")
+                           : (" (error: " + c.error + ")");
+}
+
 inline std::string format_history_value(const HistoryReport& h, std::string_view sep) {
-    std::string oc = (h.has_opencode_db || h.has_opencode_storage) ? "ok" : "none";
-    if (h.has_opencode_db || h.has_opencode_storage) {
-        std::string tags;
-        if (h.has_opencode_db) tags += "db";
-        if (h.has_opencode_storage) tags += (tags.empty() ? "storage" : "+storage");
-        if (h.has_opencode_db && !h.sqlite_ok) tags += ", no libsqlite3";
-        oc += " (" + tags + ")";
+    std::string oc = "none";
+    if (!h.opencode_error.empty()) {
+        oc = "error (" + h.opencode_error + ")";
+    } else if (h.opencode_schema != history::OpencodeSchema::none) {
+        oc = "ok (" + std::string(history::name_of(h.opencode_schema));
+        if (h.opencode_schema != history::OpencodeSchema::storage && h.has_opencode_storage) {
+            oc += "+storage";
+        }
+        oc += ")";
     }
-    std::string out = "opencode=" + oc + std::string(sep) + "claude=" +
-                      (h.has_claude ? "ok" : "none");
-    if (!h.suffix_corpus_env.empty()) {
-        out += sep;
-        out += "corpus_env=";
-        out += os::path_utf8(h.suffix_corpus_env);
-        out += h.has_suffix_corpus_env ? " (ok)" : " (missing)";
-    }
+    const std::string cl = !h.claude_error.empty()
+                               ? ("error (" + h.claude_error + ")")
+                               : (h.has_claude ? std::string("ok") : std::string("none"));
+    std::string out = "opencode=" + oc + std::string(sep) + "claude=" + cl;
+    append_corpus_text(out, sep, "corpus_env=", h.suffix_corpus_env);
+    append_corpus_text(out, sep, "corpus=", h.default_suffix_corpus);
     return out;
 }
 
@@ -423,6 +482,10 @@ inline std::string format_text(const Report& r, bool is_colour) {
 }
 
 ModelReport probe_model(const std::filesystem::path& path);
+HistoryReport probe_history(const std::filesystem::path& opencode_dir,
+                            const std::filesystem::path& claude_dir,
+                            const std::filesystem::path& suffix_corpus_env = {},
+                            const std::filesystem::path& default_suffix_corpus = {});
 Report collect(int device = 0, const std::filesystem::path& model_path = {});
 
 }  // namespace seppia::cli::doctor
