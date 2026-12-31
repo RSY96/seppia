@@ -211,38 +211,63 @@ std::size_t Cache::add_layer(int id, int experts, int slots, int fetch, int floo
         return granularity && checked::mul(count, step) >= granularity;
     };
     const int live = std::ranges::any_of(stride, can_lend) ? floor : slots;
-    table = cache::bind(storage.alloc(metadata, 256), experts, slots, fetch, live);
+    bool mapped_vmm = false;
+    bool storage_grew = false;
+    int wddm_device = 0;
+    auto alloc_storage = [&](std::size_t bytes) -> void* {
+        const std::size_t before = storage.mapped_bytes();
+        void* ptr = storage.alloc(bytes, 256, false);
+        if (!storage.is_fallback() && storage.mapped_bytes() > before) {
+            mapped_vmm = true;
+            storage_grew = true;
+            wddm_device = storage.device();
+        }
+        return ptr;
+    };
     auto backed = metadata;
     std::vector<Plane> added_planes;
     added_planes.reserve(pointers.size());
-    bool mapped_vmm_floor = false;
-    for (std::size_t i = 0; i < pointers.size(); ++i) {
-        if (!pointers[i]) continue;
-        const auto total = checked::mul(count, stride[i]);
-        void* dst;
-        if (can_lend(stride[i])) {
-            auto& plane = added_planes.emplace_back();
-            plane.layer_index = layers.size();
-            plane.max_slots = slots;
-            plane.fetch_scratch_slots = fetch;
-            plane.stride_bytes = stride[i];
-            plane.chunk_bytes = granularity;
-            plane.heap.reserve(total);
-            const auto base = checked::mul(checked::add(fetch, live), stride[i]);
-            plane.heap.grow(base, base, false, false);
-            mapped_vmm_floor |= plane.heap.mapped_bytes() > 0 && !plane.heap.is_fallback();
-            dst = plane.heap.base();
-            backed = checked::add(backed, plane.heap.mapped_bytes());
-        } else {
-            dst = storage.alloc(total, 256);
-            backed = checked::add(backed, total);
+    try {
+        table = cache::bind(alloc_storage(metadata), experts, slots, fetch, live);
+        for (std::size_t i = 0; i < pointers.size(); ++i) {
+            if (!pointers[i]) continue;
+            const auto total = checked::mul(count, stride[i]);
+            void* dst;
+            if (can_lend(stride[i])) {
+                auto& plane = added_planes.emplace_back();
+                plane.layer_index = layers.size();
+                plane.max_slots = slots;
+                plane.fetch_scratch_slots = fetch;
+                plane.stride_bytes = stride[i];
+                plane.chunk_bytes = granularity;
+                plane.heap.reserve(total);
+                const auto base = checked::mul(checked::add(fetch, live), stride[i]);
+                plane.heap.grow(base, base, false, false);
+                if (!plane.heap.is_fallback() && plane.heap.mapped_bytes() > 0) {
+                    mapped_vmm = true;
+                    wddm_device = plane.heap.device();
+                }
+                dst = plane.heap.base();
+                backed = checked::add(backed, plane.heap.mapped_bytes());
+            } else {
+                dst = alloc_storage(total);
+                backed = checked::add(backed, total);
+            }
+            table.planes[table.plane_count++] = {
+                static_cast<const std::byte*>(pointers[i]), static_cast<std::byte*>(dst), stride[i]};
+            pointers[i] = dst;
         }
-        table.planes[table.plane_count++] = {
-            static_cast<const std::byte*>(pointers[i]), static_cast<std::byte*>(dst), stride[i]};
-        pointers[i] = dst;
+    } catch (...) {
+        if (storage_grew && cuda::detail::is_wddm_device(storage.device())) {
+            try {
+                cuda::detail::sync_wddm_device(storage.device());
+            } catch (...) {
+            }
+        }
+        throw;
     }
-    if (mapped_vmm_floor && cuda::detail::is_wddm_device(added_planes.front().heap.device())) {
-        cuda::detail::sync_wddm_device(added_planes.front().heap.device());
+    if (mapped_vmm && cuda::detail::is_wddm_device(wddm_device)) {
+        cuda::detail::sync_wddm_device(wddm_device);
     }
     planes.reserve(planes.size() + added_planes.size());
     layers.reserve(layers.size() + 1);
@@ -411,15 +436,23 @@ Cache::FillPass Cache::fill_pass(int device, Stream stream, bool remap_only) {
     };
     const auto shrink_to = [&](std::span<const int> target_counts) {
         cuda::sync_setup(stream);
+        bool shrunk_any = false;
         for (std::size_t i = 0; i < planes.size(); ++i) {
             auto& heap = planes[i].heap;
             const auto target = std::max(
                 base[i].mapped_bytes,
                 plane_target_bytes(base[i], target_counts[planes[i].layer_index]));
-            if (heap.mapped_bytes() > target) heap.shrink(target);
+            const std::size_t before = heap.mapped_bytes();
+            if (before > target) {
+                heap.shrink(target, false);
+                shrunk_any |= (!heap.is_fallback() && heap.mapped_bytes() < before);
+            }
             if (heap.mapped_bytes() != target) {
                 throw std::logic_error("failed to restore the protected cache");
             }
+        }
+        if (shrunk_any && cuda::detail::is_wddm_device(device)) {
+            cuda::detail::sync_wddm_device(device);
         }
         verify();
     };
@@ -476,13 +509,21 @@ void Cache::fill_rollback_direct(int device, Stream stream) {
     }
     cuda::sync_setup(stream);
     const auto base = plane_specs();
+    bool shrunk_any = false;
     for (std::size_t i = 0; i < planes.size(); ++i) {
         auto& heap = planes[i].heap;
         const auto target = plane_target_bytes(base[i], floor_counts[planes[i].layer_index]);
-        if (heap.mapped_bytes() > target) heap.shrink(target);
+        const std::size_t before = heap.mapped_bytes();
+        if (before > target) {
+            heap.shrink(target, false);
+            shrunk_any |= (!heap.is_fallback() && heap.mapped_bytes() < before);
+        }
         if (heap.mapped_bytes() != target) {
             throw std::logic_error("failed to restore the protected cache");
         }
+    }
+    if (shrunk_any && cuda::detail::is_wddm_device(device)) {
+        cuda::detail::sync_wddm_device(device);
     }
     for (std::size_t i = 0; i < tables.size(); ++i) {
         tables[i]->min_occupied_slots = layers[i].floor_slots;

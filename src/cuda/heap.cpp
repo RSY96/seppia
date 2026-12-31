@@ -475,7 +475,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elast
     }
 }
 
-void Heap::shrink(std::size_t target_bytes) {
+void Heap::shrink(std::size_t target_bytes, bool sync_wddm) {
     if (is_fallback_ || handles_.empty()) return;
     const std::size_t keep_bytes = std::max(target_bytes, used_bytes_);
     std::size_t keep_chunks = 0;
@@ -483,7 +483,11 @@ void Heap::shrink(std::size_t target_bytes) {
     while (keep_chunks < chunk_bytes_.size() && covered < keep_bytes) {
         covered += chunk_bytes_[keep_chunks++];
     }
+    const bool shrunk = keep_chunks < handles_.size();
     unmap_from(keep_chunks);
+    if (shrunk && sync_wddm && detail::is_wddm_device(device_)) {
+        detail::sync_wddm_device(device_);
+    }
 }
 
 void Heap::unmap_from(std::size_t keep_chunks, bool sync_device) {
@@ -685,7 +689,8 @@ void* Heap::fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes) {
     return reinterpret_cast<void*>(aligned_addr);
 }
 
-void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op) {
+void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op,
+                       bool sync_wddm) {
     if (bytes == 0) {
         throw std::invalid_argument(std::string("cuda::Heap::") + op + ": bytes must be nonzero");
     }
@@ -710,13 +715,13 @@ void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, 
     const std::size_t offset = aligned - base_;
     if (bytes > reserved_bytes_ || offset > reserved_bytes_ - bytes) throw std::bad_alloc();
     const std::size_t end = offset + bytes;
-    if (commit && end > mapped_bytes_) grow(end, end - mapped_bytes_, false);
+    if (commit && end > mapped_bytes_) grow(end, end - mapped_bytes_, false, sync_wddm);
     used_bytes_ = end;
     return reinterpret_cast<void*>(base_ + offset);
 }
 
-void* Heap::alloc(std::size_t bytes, std::size_t align_bytes) {
-    return bump_alloc(bytes, align_bytes, true, "alloc");
+void* Heap::alloc(std::size_t bytes, std::size_t align_bytes, bool sync_wddm) {
+    return bump_alloc(bytes, align_bytes, true, "alloc", sync_wddm);
 }
 
 void* Heap::reserve_slice(std::size_t bytes, std::size_t align_bytes) {
