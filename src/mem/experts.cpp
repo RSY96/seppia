@@ -1,6 +1,7 @@
 #include "mem/experts.h"
 
 #include "core/checked.h"
+#include "mem/graph_cost.h"
 
 #include <algorithm>
 #include <array>
@@ -41,6 +42,92 @@ std::uint32_t integer_slot_weight(float weight) {
         throw std::invalid_argument("invalid expert weight range");
     }
     return static_cast<std::uint32_t>(scaled);
+}
+
+std::size_t estimate_balanced_slots(const Snapshot& snapshot,
+                                    std::span<const DeviceSnapshot> devices,
+                                    const ModelFootprint& footprint, const PlanRequest& request,
+                                    const ExpertPlacement& placement) noexcept {
+    if (devices.empty() || placement.cache_indices.empty() ||
+        placement.fixed.resident_bytes.empty()) {
+        return 0;
+    }
+    const auto found = std::ranges::find(
+        snapshot.limits, Resource{ResourceKind::device, devices.front().device_id},
+        &Limit::resource);
+    if (found == snapshot.limits.end()) return 0;
+    const Account& primary = found->account;
+    std::size_t usable_vram = sat_sub(primary.free_bytes, primary.floor_bytes);
+    if (primary.cap_bytes) {
+        usable_vram = std::min(
+            usable_vram, sat_sub(sat_sub(*primary.cap_bytes, primary.owned_bytes),
+                                 primary.floor_bytes));
+    }
+    const std::size_t scratch_bytes =
+        footprint.aliases_prefill_decode_scratch
+            ? std::max(footprint.prefill.minimum_bytes, footprint.decode_scratch_bytes)
+            : sat_add(footprint.prefill.minimum_bytes, footprint.decode_scratch_bytes);
+    std::size_t drafter_bytes = 0;
+    if (request.has_drafter) {
+        if (!footprint.drafter.choices.empty()) {
+            drafter_bytes = footprint.drafter.choices.front().device_bytes;
+            for (const spec::Placement& c : footprint.drafter.choices) {
+                drafter_bytes = std::min(drafter_bytes, c.device_bytes);
+            }
+        } else {
+            drafter_bytes = footprint.drafter.storage.minimum_bytes;
+        }
+    }
+    PoolConfig min_pool{};
+    min_pool.max_slots = 1;
+    min_pool.max_spec_verify_rows = request.pool_limits ? request.pool_limits->max_spec_verify_rows
+                                                        : std::max(1, request.max_decode_m);
+    const bool embed_on_gpu =
+        !footprint.supports_embed_host || (request.is_embed_host && !*request.is_embed_host);
+    const kv::Format est_kv_fmt =
+        request.is_kv_format_explicit ? request.kv_format : footprint.default_kv_format;
+    const std::size_t graph_bytes = prepare_graph_bytes(
+        footprint.num_layers, request.use_cuda_graphs, request.has_drafter, min_pool,
+        footprint.warm_graphs,
+        {.embed_on_host = !embed_on_gpu, .kv_is_sealed = kv::is_sealed(est_kv_fmt)});
+    const std::size_t non_expert = sat_add(
+        sat_add(sat_add(footprint.static_dense_bytes, footprint.lm_head_bytes),
+                sat_add(embed_on_gpu ? footprint.embed_bytes : std::size_t{0}, drafter_bytes)),
+        sat_add(scratch_bytes, graph_bytes));
+    std::size_t total_slab_bytes = 0;
+    std::size_t floor_vram = 0;
+    std::size_t min_floor = std::numeric_limits<std::size_t>::max();
+    std::size_t max_cap = std::numeric_limits<std::size_t>::max();
+    for (std::size_t idx = 0; idx < placement.cache_indices.size(); ++idx) {
+        const LayerExpertFootprint& layer = footprint.moe_layers[placement.cache_indices[idx]];
+        const std::size_t floor_slots =
+            static_cast<std::size_t>(std::max(0, placement.cache_layers[idx].floor_slots));
+        total_slab_bytes = sat_add(total_slab_bytes, layer.expert_slab_bytes);
+        floor_vram = sat_add(floor_vram, floor_slots * layer.expert_slab_bytes);
+        min_floor = std::min(min_floor, floor_slots);
+        max_cap =
+            std::min(max_cap, static_cast<std::size_t>(placement.cache_layers[idx].max_slots));
+    }
+    if (total_slab_bytes == 0 || min_floor == std::numeric_limits<std::size_t>::max()) return 0;
+    const std::size_t fixed_vram =
+        sat_add(sat_add(non_expert, placement.fixed.resident_bytes.front()), floor_vram);
+    const std::size_t spare_vram = sat_sub(usable_vram, fixed_vram);
+    return std::min(max_cap, sat_add(min_floor, spare_vram / total_slab_bytes));
+}
+
+bool collapses_unpromoted_slots(const Snapshot& snapshot, std::span<const DeviceSnapshot> devices,
+                                const ModelFootprint& footprint, const PlanRequest& request,
+                                const ExpertPlacement& base,
+                                const ExpertPlacement& cand) noexcept {
+    if (base.uses_tier || !base.is_elastic || base.cache_indices.empty() ||
+        cand.cache_indices.empty()) {
+        return false;
+    }
+    const std::size_t base_slots =
+        estimate_balanced_slots(snapshot, devices, footprint, request, base);
+    const std::size_t cand_slots =
+        estimate_balanced_slots(snapshot, devices, footprint, request, cand);
+    return base_slots > 0 && cand_slots * 4u < base_slots * 3u;
 }
 
 }  // namespace
@@ -301,6 +388,11 @@ AdjustedExperts fit_spilled_experts_with_pin_reserve(
         }
     }
     if (!best_promoted) return {};
+    if (request.ple_io == PleIoPreference::auto_pick &&
+        collapses_unpromoted_slots(snapshot, devices, footprint, request, base_placement,
+                                   best_layout)) {
+        return {};
+    }
     return {std::move(best_layout), *best_promoted, true};
 }
 
@@ -324,18 +416,24 @@ std::size_t choose_pin_headroom_promoted(
     std::size_t lo = 1;
     std::size_t hi = n_layers - 1;
     std::size_t best_promoted = 0;
+    ExpertPlacement best_cand{};
     while (lo <= hi) {
         const std::size_t mid = lo + (hi - lo) / 2;
-        const ExpertPlacement cand =
+        ExpertPlacement cand =
             place_experts(snapshot, devices, host, footprint, request, mode,
                           ExpertBacking::pinned_ram, use_peers, mid, reserved_pin_bytes);
         if (cand.is_valid) {
             best_promoted = mid;
+            best_cand = std::move(cand);
             if (mid == lo) break;
             hi = mid - 1;
         } else {
             lo = mid + 1;
         }
+    }
+    if (best_promoted > 0 &&
+        collapses_unpromoted_slots(snapshot, devices, footprint, request, base, best_cand)) {
+        return 0;
     }
     return best_promoted;
 }

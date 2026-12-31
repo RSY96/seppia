@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/os.h"
 #include "cuda/check.h"
 #include "cuda/buffer.h"
 #include "test_support.h"
@@ -53,6 +54,7 @@ struct VramScope {
     void check_clean(const char* label) const {
         SEPPIA_TEST_CHECK(cuda::PinnedHost::total_pinned_bytes() == pins0_bytes);
         if (!discrete) return;
+        if (seppia::env::flag("SEPPIA_UNDER_SANITIZER").value_or(false)) return;
         std::size_t free_now_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_now_bytes, &total_bytes));

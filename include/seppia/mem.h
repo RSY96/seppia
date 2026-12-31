@@ -199,9 +199,11 @@ constexpr std::size_t startup_floor_bytes(
 }
 
 constexpr std::size_t usable_above_floor(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
-                                         bool has_nvml_free, std::size_t floor_bytes) noexcept {
-    const std::size_t free_bytes =
-        has_nvml_free ? (std::min)(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
+                                         bool has_nvml_free, std::size_t floor_bytes,
+                                         bool is_wddm = false,
+                                         bool is_unified_memory = false) noexcept {
+    const std::size_t free_bytes = physical_free_vram_bytes(
+        cuda_free_bytes, nvml_free_bytes, has_nvml_free, is_wddm, is_unified_memory);
     return sat_sub(free_bytes, floor_bytes);
 }
 
@@ -401,7 +403,8 @@ struct Profile {
 };
 
 Profile pick(const gpu::Facts& facts, Preset preset, const Overrides& overrides = {},
-             const ModelConfig& model = {});
+             const ModelConfig& model = {},
+             std::optional<std::size_t> vram_budget_bytes = std::nullopt);
 std::string describe(const Precision& p);
 
 constexpr std::string_view name_of(Preset preset) noexcept {

@@ -2,7 +2,7 @@
 
 #include "mem/graph_cost.h"
 #include "mem/pool.h"
-#include "mem/solver.h"
+#include "mem/fit.h"
 #include "seppia/function_ref.h"
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
@@ -313,6 +313,7 @@ struct ModelFootprint {
     bool supports_nvme_experts = false;
     bool supports_mmap_experts = false;
     bool supports_cpu_miss_compute = false;
+    bool has_moe_lora = false;
     std::size_t (*measure_hybrid_stage_bytes)(std::span<const LayerExpertFootprint>,
                                               std::span<const int>) = nullptr;
     KvBacking kv_backing = KvBacking::vmm;
@@ -330,7 +331,7 @@ struct ModelFootprint {
     int max_prefill_chunk_tokens = 0;
     int min_prefill_chunk_tokens = 0;
     int min_verify_rows = 0;
-    int expected_warm_graph_count = 0;
+    WarmGraphProfile warm_graphs{};
 
     constexpr bool format_has_slot_checkpoints(kv::Format fmt) const noexcept {
         const auto& kv = kv_by_format[static_cast<std::size_t>(fmt)];
@@ -524,6 +525,7 @@ struct MemoryPlan {
     bool spill_mode_explicit = false;
     bool gpu_floor_fits_reserved_kv = false;
     bool has_spilled_experts = false;
+    bool allow_dual_dispatch = false;
     std::string spill_mode_fallback_reason;
     std::array<int, kv::k_format_count> max_startable_ctx_by_fmt{};
     std::optional<SpecPlanSummary> spec_plan;
@@ -570,6 +572,7 @@ constexpr PoolLimits make_pool_limits(const PoolLimitsInput& in) noexcept {
         .auto_expand_slots = in.auto_expand_slots,
         .use_multi_slot_spec = in.use_multi_slot_spec,
         .use_drafter_placement_neural_cap = in.use_drafter_placement_neural_cap,
+        .checkpoint_slots_explicit = in.requested_checkpoint_slots.has_value(),
     };
 }
 
@@ -601,6 +604,10 @@ struct ReconcileInput {
 
 int reconcile_pages(const ReconcileInput& in) noexcept;
 
+std::size_t kv_resident_grow_vram_bytes(const MemoryPlan& plan, std::size_t vmm_granularity_bytes,
+                                        const KvResidentCapability& kv_resident, int max_decode_m,
+                                        std::size_t host_page_bytes) noexcept;
+
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id = 0,
                                bool is_blas_prewarmed = false);
 
@@ -618,5 +625,17 @@ std::string format_layout(const MemoryPlan& plan, std::string_view stage, uint64
                           std::span<const Backing> arenas, const Account& account);
 
 std::string format_plan(const MemoryPlan& plan, bool as_json = false);
+
+inline LayerExpertPlan layer_expert_plan_for(const MemoryPlan& plan, int layer,
+                                             int experts) noexcept {
+    for (const LayerExpertPlan& entry : plan.expert_layers) {
+        if (entry.layer == layer) return entry;
+    }
+    return LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
+}
+
+constexpr bool is_layer_host_backed(const LayerExpertPlan& entry, int experts) noexcept {
+    return entry.peer_vram_slots == 0 && (entry.primary_vram_slots < experts || entry.ram_slots > 0);
+}
 
 }  // namespace seppia::mem

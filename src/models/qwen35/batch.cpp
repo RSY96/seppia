@@ -129,8 +129,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
     const bool trees =
         fast && batch_spec().supports_batch_trees && drafter_ && drafter_->supports_tree_mode();
     const Stream stream = stream_.get();
-    models::WarmFlags warm_flags = models::k_warm_second_slot | models::k_warm_topk_verify |
-                                   models::k_warm_dense_decode | models::k_warm_seal_after;
+    models::WarmFlags warm_flags = k_base_warm_flags;
     if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
     if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;
@@ -438,7 +437,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
             plan.effective_req, result, plan.capture_slots, plan.exec_rows, next_gdn_bank,
             plan.use_batch_tree, k_qwen35_max_tree_nodes, gdn_conv_[0], gdn_conv_[1],
             static_cast<std::size_t>(gdn_conv_slot_stride_elems_),
-            gdn_conv_elems(model_) * sizeof(float), stream);
+            model_.gdn_conv_layer_elems() * sizeof(float), stream);
     }
     moe_tier_.refresh_stats();
     return result;

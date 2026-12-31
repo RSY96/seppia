@@ -51,25 +51,16 @@ void* offset_slot_bytes(void* base, int slot, std::int64_t stride) noexcept {
     return static_cast<std::byte*>(base) + static_cast<std::size_t>(slot) * static_cast<std::size_t>(stride);
 }
 
-int gqa_chunk_rows(const weights::Dense& w, const GqaLayerArgs& args, int rows) noexcept {
-    if (args.phase != GqaPhase::prefill && args.slots_dev != nullptr &&
-        args.nvfp4_batched_chunk_rows < 4096 &&
-        rows > kernels::dense::k_mx_mma_max_m && rows <= 64 &&
-        w.format == weights::QuantFormat::nvfp4) {
-        return args.nvfp4_batched_chunk_rows;
-    }
-    return 4096;
-}
-
 void run_gqa_linear(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tensor<Bf16> out,
                     const GqaLayerArgs& args, const gpu::Facts& f, const gpu::Paths& p,
                     bool x_q8_ready) {
+    const bool prefer_a16_decode = (args.phase == GqaPhase::decode);
     if (args.q8_in != Q8Input::none) {
-        run_dense_proj(c, x, w, out, f, p, x_q8_ready);
+        run_dense_proj(c, x, w, out, f, p, x_q8_ready, 0, prefer_a16_decode);
         return;
     }
-    Linear lin{w, nullptr, &f, &p, gqa_chunk_rows(w, args, x.rows)};
-    lin.prefer_a16_decode = args.prefer_a16_decode;
+    Linear lin{w, nullptr, &f, &p};
+    lin.prefer_a16_decode = prefer_a16_decode;
     lin.forward(c, x, out);
 }
 
@@ -268,9 +259,10 @@ GqaQkvProjOut project_gqa_qkv(Ctx& c, const GqaLayerWeights& w, const GqaLayerAr
         !use_mrope && fmt_direct_ok && head_dim <= 256 &&
         (!is_batched || (args.block_table != nullptr && args.max_pages > 0));
 
+    const bool alloc_kv = c.is_measuring() || !direct_store;
     auto q_out = c.alloc<Bf16>(tokens, q_dim);
-    auto k_out = direct_store ? Tensor<Bf16>{} : c.alloc<Bf16>(tokens, kv_dim);
-    auto v_out = direct_store ? Tensor<Bf16>{} : c.alloc<Bf16>(tokens, kv_dim);
+    auto k_out = alloc_kv ? c.alloc<Bf16>(tokens, kv_dim) : Tensor<Bf16>{};
+    auto v_out = alloc_kv ? c.alloc<Bf16>(tokens, kv_dim) : Tensor<Bf16>{};
 
     const int rotary_dim = args.rope.rotary_dim > 0 ? args.rope.rotary_dim : head_dim;
     const int q_head_stride =

@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"
+#include "mem/graph_cost.h"
 #include "nn/batch.h"
 #include "weights/layout.h"
 #include "models/muse_glimmer/kernels.h"
@@ -24,8 +25,6 @@
 namespace seppia::models::muse_glimmer {
 
 inline constexpr std::string_view k_family_name = "muse_glimmer";
-inline constexpr std::string_view k_supported_kv_formats =
-    "bf16, fp8, int8, seal4, seal42, seal3, seal2";
 
 inline constexpr int k_default_hidden = 6656;
 inline constexpr int k_default_layers = 52;
@@ -146,10 +145,6 @@ constexpr bool is_default_sliding_layer(int layer_idx,
                                         int full_interval = k_default_full_attn_interval) noexcept {
     if (layer_idx < 0) return false;
     return full_interval > 0 ? (((layer_idx + 1) % full_interval) != 0) : true;
-}
-
-constexpr bool is_supported_kv_format(kv::Format fmt) noexcept {
-    return seppia::kernels::attn::gqa_supports_kv_format(fmt);
 }
 
 constexpr kv::Format default_kv_format(bool has_fp8) noexcept {
@@ -473,6 +468,29 @@ inline std::size_t estimate_bound_arena_bytes(const ArchParams& arch, int prefil
     const std::size_t prefill_taps =
         estimate_prefill_taps_arena_bytes(arch, std::max(1, prefill_chunk_tokens), tap_count);
     return swa_stash + slot_meta + fixed_io + prefill_io + taps + prefill_taps;
+}
+
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_topk_verify | mem::k_warm_seal_after;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    mem::WarmFlags flags = k_base_warm_flags;
+    if (in.fast_head) flags |= mem::k_warm_fast_head;
+    if (in.record_taps) flags |= mem::k_warm_record_taps;
+    if (in.use_trees) flags |= mem::k_warm_trees;
+    int extra_verify_solo = 0;
+    int extra_verify_solo_gpu_embed = 0;
+    if (in.has_drafter) {
+        extra_verify_solo = k_max_decode_m * (in.fast_head ? 2 : 1);
+        if (in.fast_head) extra_verify_solo_gpu_embed = k_max_decode_m - 1;
+        if (in.fast_head && in.record_taps && in.use_trees) extra_verify_solo += 3;
+    }
+    return mem::WarmGraphProfile{
+        .flags = flags,
+        .max_decode_m = 0,
+        .extra_verify_solo_graphs = extra_verify_solo,
+        .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
+    };
 }
 
 }  // namespace seppia::models::muse_glimmer

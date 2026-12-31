@@ -30,17 +30,8 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-mem::LayerExpertPlan layer_expert_plan_for(const mem::MemoryPlan& plan, int layer,
-                                           int experts) noexcept {
-    for (const mem::LayerExpertPlan& lp : plan.expert_layers) {
-        if (lp.layer == layer) return lp;
-    }
-    return mem::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
-}
-
-bool is_layer_host_backed(const mem::LayerExpertPlan& lp, int experts) noexcept {
-    return lp.peer_vram_slots == 0 && (lp.primary_vram_slots < experts || lp.ram_slots > 0);
-}
+using mem::is_layer_host_backed;
+using mem::layer_expert_plan_for;
 
 weights::QuantFormat resolve_dense_format(const RuntimeConfig& cfg) {
     const weights::QuantFormat fmt = cfg.profile.precision.dense;
@@ -54,6 +45,14 @@ weights::QuantFormat resolve_dense_format(const RuntimeConfig& cfg) {
 bool try_init_hybrid_spill(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
                            Stream stream) {
     if (w.moe_host_layers <= 0) return false;
+    const bool has_expert_lora = std::any_of(
+        w.layers.begin(), w.layers.end(),
+        [](const LayerWeights& lw) noexcept { return !lw.moe.expert_lora.empty(); });
+    if (has_expert_lora) {
+        SEPPIA_CHECK(cfg.memory_plan.resolved_spill_mode != SpillMode::hybrid,
+                     "qwen35 load: hybrid spilled MoE cannot run with active 3D MoE LoRA");
+        return false;
+    }
     std::vector<moe::PinnedSpillLayerBinding> bindings;
     bindings.reserve(w.layers.size());
     for (LayerWeights& lw : w.layers) {
@@ -119,7 +118,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const std::string embed_name = is_gguf ? "token_embd.weight" : (hf_pfx + "embed_tokens.weight");
     const auto head_name = weights::output_weight_name(
         is_gguf, hf_pfx, embed_name,
-        [&](std::string_view name) { return weights::has_dense_weight(bundle, name); });
+        [&](std::string_view name) { return weights::has_weight_stem(bundle, name); });
     const std::string final_norm_name = is_gguf ? "output_norm.weight" : (hf_pfx + "norm.weight");
 
     const int hidden = model.hidden;

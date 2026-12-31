@@ -42,24 +42,13 @@ __device__ __forceinline__ float gdn_row_sums(const float (&partial)[4], int lan
     return sum;
 }
 
-__device__ __forceinline__ float gdn_2row_sums(float a0, float a1, int lane) {
-    const bool upper16 = (lane & 16) != 0;
-    float sum =
-        (upper16 ? a1 : a0) + __shfl_xor_sync(0xFFFFFFFFu, upper16 ? a0 : a1, 16);
-    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 8);
-    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 4);
-    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 2);
-    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
-    return sum;
-}
-
 template <class V>
 __device__ __forceinline__ void gdn_update_2rows(typename V::Vec& s0, typename V::Vec& s1,
                                                  typename V::Vec kv, float decay, float beta_t,
                                                  float v_owned, int lane) {
     s0 = V::scale(s0, decay);
     s1 = V::scale(s1, decay);
-    const float kv_mem = gdn_2row_sums(V::dot(s0, kv), V::dot(s1, kv), lane);
+    const float kv_mem = warp_sum2(V::dot(s0, kv), V::dot(s1, kv), lane);
     const float delta_owned = (v_owned - kv_mem) * beta_t;
     const float d0 = __shfl_sync(0xFFFFFFFFu, delta_owned, 0);
     const float d1 = __shfl_sync(0xFFFFFFFFu, delta_owned, 16);
@@ -73,7 +62,7 @@ __device__ __forceinline__ void gdn_step_2rows_out(typename V::Vec& s0, typename
                                                    float decay, float beta_t, float v_owned,
                                                    int lane, __nv_bfloat16* __restrict__ out_ptr) {
     gdn_update_2rows<V>(s0, s1, kv, decay, beta_t, v_owned, lane);
-    const float o_owned = gdn_2row_sums(V::dot(s0, qv), V::dot(s1, qv), lane);
+    const float o_owned = warp_sum2(V::dot(s0, qv), V::dot(s1, qv), lane);
     const float o0 = __shfl_sync(0xFFFFFFFFu, o_owned, 0);
     const float o1 = __shfl_sync(0xFFFFFFFFu, o_owned, 16);
     if (lane == 0) {
@@ -168,9 +157,9 @@ compute_gates_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* _
     const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
     const float dt_b = dt_bias[h];
     pdl_wait();
-    const float a_val = __bfloat162float(a[idx]) + dt_b;
+    const float a_val = __bfloat162float(detail::load_bf16_pdl(a + idx)) + dt_b;
     g_out[idx] = neg_a * softplus_f32(a_val);
-    beta_out[idx] = sigmoid_f32(__bfloat162float(b[idx]));
+    beta_out[idx] = sigmoid_f32(__bfloat162float(detail::load_bf16_pdl(b + idx)));
     pdl_trigger();
 }
 
@@ -225,7 +214,7 @@ struct VecTraits<128> {
     }
 
     __device__ __forceinline__ static Vec load_bf16(const __nv_bfloat16* p) {
-        return load_bf16x4(p);
+        return detail::load_bf16x4_pdl(p);
     }
 
     __device__ __forceinline__ static float dot(Vec a, Vec b) { return dot4(a, b); }
@@ -271,7 +260,7 @@ struct VecTraits<64> {
     }
 
     __device__ __forceinline__ static Vec load_bf16(const __nv_bfloat16* p) {
-        const uint32_t u = *reinterpret_cast<const uint32_t*>(p);
+        const uint32_t u = pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(p));
         return make_float2(bf16_lo_to_f32(u), bf16_hi_to_f32(u));
     }
 
@@ -1471,8 +1460,10 @@ commit_rec_all_layers_kernel(const CommitLayerArgs* __restrict__ layers, int k_h
     constexpr int k_elems = V::k_elems;
 
     pdl_wait();
-    const int n = commit_dev ? commit_dev->count
-                             : (linear_count_dev ? *linear_count_dev : linear_count);
+    const int n = commit_dev
+                      ? pdl_load_gpu_relaxed_i32(&commit_dev->count)
+                      : (linear_count_dev ? pdl_load_gpu_relaxed_i32(linear_count_dev)
+                                          : linear_count);
     if (n <= 0) {
         pdl_trigger();
         return;

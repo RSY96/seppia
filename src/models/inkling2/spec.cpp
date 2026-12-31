@@ -894,24 +894,19 @@ class Inkling2Verify final : public models::ModelVerify {
 
     ~Inkling2Verify() noexcept override { wait_pending_tree_commit(); }
 
-    void wait_pending_tree_commit() noexcept {
-        if (!tree_commit_pending_) return;
-        if (m_.dflash_tree_.join_event) {
-            const cudaError_t err =
-                cudaStreamWaitEvent(stream_, m_.dflash_tree_.join_event.get(), 0);
-            if (err != cudaSuccess) {
-                (void)cudaGetLastError();
-                char msg[192];
-                std::snprintf(msg, sizeof(msg),
-                              "inkling2: pending tree commit wait failed: %s",
-                              cudaGetErrorString(err));
-                try {
-                    log::warn(msg);
-                } catch (...) {
-                }
-            }
-        }
-        tree_commit_pending_ = false;
+    void wait_pending_tree_commit() noexcept { pending_tree_commit_ = {}; }
+
+    bool prefill_forced(std::span<const int32_t> tokens, int start_pos, bool record_taps,
+                        CancelToken cancel, spec::Drafter& drafter,
+                        const float** last_logits_dev_out = nullptr) override {
+        wait_pending_tree_commit();
+        return models::ModelVerify::prefill_forced(tokens, start_pos, record_taps, cancel, drafter,
+                                                   last_logits_dev_out);
+    }
+
+    const float* decode_logits(int32_t token, int pos) override {
+        wait_pending_tree_commit();
+        return models::ModelVerify::decode_logits(token, pos);
     }
 
     spec::VerifyMode mode(const Sampling& sampling, bool has_modifiers,
@@ -1147,12 +1142,12 @@ class Inkling2Verify final : public models::ModelVerify {
             }
             if (!sc.is_terminal && !sc.used_device_overlap && last_is_dflash_tree_ &&
                 m_.capture_stream_.get() != nullptr) {
-                m_.dflash_tree_.fork_event.record(stream_);
-                m_.dflash_tree_.fork_event.wait(m_.capture_stream_.get());
+                pending_tree_commit_ = cuda::StreamFork(stream_, m_.capture_stream_.get(),
+                                                        m_.dflash_tree_.fork_event,
+                                                        m_.dflash_tree_.join_event);
                 m_.state_->compact_tree(sc.round_pos, sc.verified_rows, path.data(), sc.keep_rows,
                                         m_.scratch_->backup, hist, m_.capture_stream_.get());
-                m_.dflash_tree_.join_event.record(m_.capture_stream_.get());
-                tree_commit_pending_ = true;
+                pending_tree_commit_.mark_done();
             } else {
                 m_.state_->compact_tree(sc.round_pos, sc.verified_rows, path.data(), sc.keep_rows,
                                         m_.scratch_->backup, hist, stream_);
@@ -1197,7 +1192,7 @@ class Inkling2Verify final : public models::ModelVerify {
     bool use_greedy_switch_ = false;
     bool use_device_overlap_ = false;
     bool use_tree_spec_ = false;
-    bool tree_commit_pending_ = false;
+    cuda::StreamFork pending_tree_commit_{};
     bool last_is_dflash_tree_ = false;
 };
 
@@ -1232,7 +1227,10 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         .max_ctx_tokens = state_->kv.mapped_ctx,
         .logits_stride_elems = arch_.logits_stride,
         .max_decode_m = max_verify_w,
-        .max_wide_rows = std::min(spec::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk),
+        .max_wide_rows = std::min(
+            std::min(spec::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk),
+            kv::is_sealed(state_->kv.format) ? kv::k_seal_max_exact_verify_rows
+                                             : spec::k_suffix_wide_max_tokens + 1),
         .max_tree_nodes = k_inkling2_max_tree_nodes,
         .has_taps = drafter.has_taps(),
         .use_decode_logits_for_m1 = true,

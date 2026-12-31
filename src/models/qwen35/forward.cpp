@@ -56,22 +56,6 @@ bool layer_wants_input_q8(const LayerWeights& lw, int tokens) noexcept {
         tokens, {&lw.gdn.qkv_z, &lw.gdn.qkv, &lw.gdn.z, &lw.gdn.ba, &lw.gdn.b, &lw.gdn.a});
 }
 
-std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
-    if (d.data == nullptr || d.rows <= 0 || d.cols <= 0) return 0;
-    if (d.layout == weights::DenseLayout::s8tc_16x32) {
-        return kernels::dense::s8tc_matrix_bytes(d.format, d.rows, d.cols);
-    }
-    if (d.layout != weights::DenseLayout::row_major) return 0;
-    const weights::FormatSpec spec = weights::format_spec(d.format);
-    if ((d.format == weights::QuantFormat::q8_0 && d.scales != nullptr) ||
-        weights::has_cap(spec.caps, weights::QuantCap::dense_tail_cols)) {
-        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols);
-    }
-    if (spec.qk <= 0 || spec.block_bytes == 0 || (d.cols % spec.qk) != 0) return 0;
-    return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols / spec.qk) *
-           spec.block_bytes;
-}
-
 std::pair<const void*, std::size_t> next_layer_dense_prefetch(const Weights& weights,
                                                               const MoeWeights& mw) noexcept {
     const std::size_t n_layers = weights.layers.size();
@@ -89,7 +73,7 @@ std::pair<const void*, std::size_t> next_layer_dense_prefetch(const Weights& wei
             target = &weights.lm_head;
         }
         if (target != nullptr) {
-            const std::size_t bytes = dense_l2_warm_bytes(*target);
+            const std::size_t bytes = nn::dense_l2_warm_bytes(*target);
             if (bytes > 0) return {target->data, bytes};
         }
         break;
@@ -100,8 +84,10 @@ std::pair<const void*, std::size_t> next_layer_dense_prefetch(const Weights& wei
 }  // namespace
 
 void Model::run_dense_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const weights::Dense& w,
-                           nn::Tensor<__nv_bfloat16> out, bool x_q8_ready, int q8_slot) const {
-    nn::run_dense_proj(c, x, w, out, cfg_.facts, cfg_.profile.precision.paths, x_q8_ready, q8_slot);
+                           nn::Tensor<__nv_bfloat16> out, bool x_q8_ready, int q8_slot,
+                           bool prefer_a16_decode) const {
+    nn::run_dense_proj(c, x, w, out, cfg_.facts, cfg_.profile.precision.paths, x_q8_ready, q8_slot,
+                       prefer_a16_decode);
 }
 
 void Model::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
@@ -126,7 +112,7 @@ void Model::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
             .paths = &cfg_.profile.precision.paths,
             .shape = shape,
             .rms_norm_eps = model_.rms_norm_eps,
-            .conv_elems = gdn_conv_elems(model_),
+            .conv_elems = model_.gdn_conv_layer_elems(),
             .x_norm = x_norm,
             .h = h,
             .post_norm_w = lw.post_norm,
@@ -468,8 +454,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const BatchStepSlot
     if (!c.is_measuring() && is_batch_verify && bs != nullptr && num_full_ > 0) {
         const kernels::SlotTreeCommit* const commits_dev =
             (bs->slot_trees_dev != nullptr) ? sampler_.slot_tree_commits_dev() : nullptr;
-        static_assert(nn::k_max_spec_verify_rows <=
-                      kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+        static_assert(nn::k_max_spec_verify_rows <= kv::k_seal_max_commit_rows);
         spec::commit_gqa_batch(gqa_commit_target(), bs->slots_dev,
                                sampler_.slot_accepted_tokens_dev(), commits_dev, bs->bucket_slots,
                                commits_dev != nullptr, dev_block_tables_,
@@ -658,7 +643,7 @@ std::size_t Model::measure_decode_scratch_bytes(int max_rows) {
         .probe_prefill_last = true,
         .has_fast_head = has_fast_head,
         .probe_solo_mega = true,
-        .max_pruned_rows = kernels::head::pruned::k_max_batch_rows,
+        .max_pruned_rows = cap_rows,
     };
     const auto measure_one = [&](int rows, nn::StepHeadKind hk, nn::StepKind mode,
                                  bool prefill_last) {

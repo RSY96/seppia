@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/math.h"
 #include "kernels/attn/gqa_common.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/numerics.cuh"
@@ -35,9 +36,7 @@ __device__ __forceinline__ Bf16x8 ld_dep_bf16x8(const Bf16x8* p) {
     return u4_to_bf16x8(seppia::kernels::pdl_ldg_dep_u4(p));
 }
 
-inline bool is_aligned_16(const void* p) noexcept {
-    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
-}
+using math::is_aligned_16;
 
 __device__ __forceinline__ int32_t pack_q8x4(int32_t q0, int32_t q1, int32_t q2, int32_t q3) {
     return static_cast<int32_t>((static_cast<uint32_t>(q0) & 0xFFu) |
@@ -137,7 +136,11 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
     int8_t* __restrict__ dst_i8 = nullptr, uint16_t* __restrict__ dst_i8_scales = nullptr,
     float post_scale = 1.0f, bool interleaved_rope = false) {
     const int tid = static_cast<int>(threadIdx.x);
-    const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
+    const float v =
+        (tid < head_dim)
+            ? __bfloat162float(__ushort_as_bfloat16(seppia::kernels::pdl_load_gpu_relaxed_u16(
+                  reinterpret_cast<const uint16_t*>(src + tid))))
+            : 0.0f;
     const float ss = seppia::kernels::block_reduce_sum<k_n_threads>(v * v, smem);
     float inv_rms = 0.0f;
     float v_scaled = v;
@@ -242,7 +245,9 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
     float ss = 0.0f;
     float local_max = 0.0f;
     for (int d = tid; d < head_dim; d += k_nt) {
-        const float v = __bfloat162float(src[d]);
+        const float v = __bfloat162float(__ushort_as_bfloat16(
+            seppia::kernels::pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(src + d))));
+        s_rot[d] = v;
         ss += v * v;
         local_max = fmaxf(local_max, fabsf(v));
     }
@@ -257,7 +262,7 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
             inv_m = 1.0f / amax;
             float sss = 0.0f;
             for (int d = tid; d < head_dim; d += k_nt) {
-                const float vs = __bfloat162float(src[d]) * inv_m;
+                const float vs = s_rot[d] * inv_m;
                 sss += vs * vs;
             }
             const float total_sss = seppia::kernels::block_reduce_sum<k_nt>(sss, smem);
@@ -268,8 +273,7 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
 
     for (int d = tid; d < head_dim; d += k_nt) {
         const float w = (norm_w != nullptr ? norm_w[d] : 1.0f) * post_scale;
-        s_rot[d] =
-            __bfloat162float(__float2bfloat16_rn((__bfloat162float(src[d]) * inv_m) * inv_rms * w));
+        s_rot[d] = __bfloat162float(__float2bfloat16_rn((s_rot[d] * inv_m) * inv_rms * w));
     }
     __syncthreads();
 

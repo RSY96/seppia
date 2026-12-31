@@ -199,6 +199,19 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
         dev_batch_logits_ != nullptr && prefill_tok_ring_.is_ready()) {
         s.packed_prefill_cap_tokens =
             std::min(prefill_chunk_cap(), prefill_tok_ring_.capacity_tokens());
+        if (weights_ != nullptr) {
+            bool has_s8tc = kernels::dense::any_s8tc_dense({&weights_->lm_head});
+            for (const LayerWeights& lw : weights_->layers) {
+                if (has_s8tc) break;
+                has_s8tc = kernels::dense::any_s8tc_dense(
+                    {&lw.attn.q, &lw.attn.qkv, &lw.attn.o, &lw.gdn.qkv, &lw.gdn.qkv_z, &lw.gdn.out,
+                     &lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_down});
+            }
+            if (has_s8tc) {
+                s.packed_prefill_regime_caps = {kernels::dense::k_max_decode_m,
+                                                kernels::dense::k_small_gemm_max_m};
+            }
+        }
     }
     s.has_offloaded_experts =
         (weights_ != nullptr &&
@@ -339,7 +352,7 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
         return;
     }
     const bool l2_persist_on = cfg_.profile.precision.paths.l2_persist_state;
-    const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
+    const std::size_t conv_b = model_.gdn_conv_layer_elems() * sizeof(float);
     if (const auto up = pending_gdn_.take_solo(stream)) {
         const auto bu = static_cast<std::size_t>(up->bank & 1);
         if (dev_gdn_commit_descs_[bu] != nullptr) {
@@ -393,8 +406,8 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
 
 void Model::reset_gdn_slot(int32_t slot_id, Stream stream) {
     if (num_gdn_ <= 0) return;
-    const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
-    const std::size_t rec_b = gdn_rec_elems(model_) * sizeof(float);
+    const std::size_t conv_b = model_.gdn_conv_layer_elems() * sizeof(float);
+    const std::size_t rec_b = model_.gdn_rec_layer_elems() * sizeof(float);
     for (int g = 0; g < num_gdn_; ++g) {
         const auto gi = static_cast<std::size_t>(g);
         for (int bank = 0; bank < 2; ++bank) {
@@ -496,19 +509,20 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
         kv_.mapped_ctx = std::min(max_ctx, initial_pages * page_tokens);
     }
 
+    const int min_verify_rows = (drafter_ != nullptr) ? k_max_decode_m : 1;
     const int max_verify_rows = std::clamp(
-        std::max({cfg.max_spec_verify_rows, cfg.max_slots, k_max_decode_m}), k_max_decode_m,
+        std::max({cfg.max_spec_verify_rows, cfg.max_slots, min_verify_rows}), min_verify_rows,
         k_max_step_rows);
     fitted_spec_verify_rows_ = max_verify_rows;
     batch_logits_rows_ = static_cast<int>(step_row_bucket_for(max_verify_rows));
 
     seal_kv_stash_.assign(nf, nullptr);
     kv_.init_seal_buffers(total_slots_, model_.kv_heads, model_.head_dim, batch_logits_rows_,
-                          seal_arena_, seal_stash_arena_, seal_kv_stash_, stream);
+                          seal_arena_, stream, &seal_stash_arena_, seal_kv_stash_);
 
     const auto ng = static_cast<std::size_t>(num_gdn_);
-    const std::size_t conv_stride = math::align_up(gdn_conv_elems(model_), std::size_t{64});
-    const std::size_t rec_layer_stride = math::align_up(gdn_rec_elems(model_), std::size_t{64});
+    const std::size_t conv_stride = math::align_up(model_.gdn_conv_layer_elems(), std::size_t{64});
+    const std::size_t rec_layer_stride = math::align_up(model_.gdn_rec_layer_elems(), std::size_t{64});
     gdn_conv_slot_stride_elems_ = static_cast<int64_t>(conv_stride);
     gdn_rec_layer_stride_elems_ = static_cast<int64_t>(rec_layer_stride);
     gdn_rec_slot_stride_elems_ = static_cast<int64_t>(ng * rec_layer_stride);
@@ -649,20 +663,20 @@ int Model::resize_kv(const KvResizeRequest& req) {
         case KvResizeMode::grow: {
             if (!batch_pool_initialized_ || !kv_vmm_) return kv_.mapped_pages;
             const int mapped =
-                kv_.grow_pages(req.target, req.min_or_tail, elastic_kv_args(true)).mapped_pages;
+                kv_.grow_pages(req.target_pages, req.min_pages, elastic_kv_args(true)).mapped_pages;
             sync_model_info();
             return mapped;
         }
         case KvResizeMode::shrink: {
             if (!batch_pool_initialized_ || !kv_vmm_) return kv_.mapped_pages;
             const int mapped =
-                kv_.shrink_pages(req.target, req.release_to_driver, elastic_kv_args(true))
+                kv_.shrink_pages(req.target_pages, req.release_to_driver, elastic_kv_args(true))
                     .mapped_pages;
             sync_model_info();
             return mapped;
         }
         case KvResizeMode::clamp_ctx:
-            kv_.clamp_max_ctx(req.target, req.min_or_tail);
+            kv_.clamp_max_ctx(req.max_ctx_tokens, req.tail_pages);
             sync_model_info();
             return kv_.mapped_pages;
     }
@@ -745,8 +759,8 @@ void Model::copy_slot(nn::SlotRef dst, nn::SlotRef src) {
     Stream stream = stream_.get();
     flush_pending_gdn_if_needed(stream);
     const auto bu = static_cast<std::size_t>(pending_gdn_.cur_bank() & 1);
-    const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
-    const std::size_t rec_b = gdn_rec_elems(model_) * sizeof(float);
+    const std::size_t conv_b = model_.gdn_conv_layer_elems() * sizeof(float);
+    const std::size_t rec_b = model_.gdn_rec_layer_elems() * sizeof(float);
 
     std::vector<core::Copy> ops;
     ops.reserve(static_cast<std::size_t>(num_gdn_) * 3u);
@@ -796,8 +810,8 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
     if (phys_slot.has_value()) {
         const int phys = *phys_slot;
         const auto bank = static_cast<std::size_t>(pending_gdn_.cur_bank() & 1);
-        const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
-        const std::size_t rec_b = gdn_rec_elems(model_) * sizeof(float);
+        const std::size_t conv_b = model_.gdn_conv_layer_elems() * sizeof(float);
+        const std::size_t rec_b = model_.gdn_rec_layer_elems() * sizeof(float);
         for (int g = 0; g < num_gdn_; ++g) {
             const auto gi = static_cast<std::size_t>(g);
             plan.push(gdn_conv_[bank][gi] +
@@ -825,7 +839,7 @@ bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> 
         const int phys = slots_.resolve_phys_slot(state_slot);
         const auto src_bank = static_cast<std::size_t>(pending_gdn_.cur_bank() & 1);
         const auto dst_bank = src_bank ^ 1u;
-        const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
+        const std::size_t conv_b = model_.gdn_conv_layer_elems() * sizeof(float);
         const std::size_t slot_off = static_cast<std::size_t>(phys) * gdn_conv_slot_stride_elems_;
         std::vector<core::Copy> ops;
         ops.reserve(static_cast<std::size_t>(num_gdn_));

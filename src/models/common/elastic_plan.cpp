@@ -33,7 +33,7 @@ std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size
 
 std::vector<cuda::VmmTarget> build_kv_only_shrink_targets(
     int target_pages, std::span<const KvPlaneSpec> kv_planes,
-    std::span<const moe::MoePlaneSpec> moe_planes) {
+    std::span<const moe::PlaneSpec> moe_planes) {
     std::vector<cuda::VmmTarget> targets;
     targets.reserve(kv_planes.size() + moe_planes.size());
     for (const auto& plane : kv_planes) {
@@ -83,34 +83,61 @@ ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
 
 StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& in) noexcept {
     StartupElasticFillPlan out{};
+    const bool concurrent_dual = !in.trim_inactive_graphs;
+    const std::size_t measured_first_graph_bytes =
+        std::max(in.graph_pool_bytes, in.spent_graph_bytes);
     out.second_graph_est_bytes =
         (in.use_cuda_graphs && in.can_become_direct)
             ? mem::estimate_second_graph_set_bytes(
-                  in.num_layers, true, in.has_drafter, in.pool, in.expected_warm_graph_count,
-                  in.graph_pool_bytes, in.extra_resident_verify_pairs)
+                  in.num_layers, true, in.has_drafter, in.pool, in.warm_graphs,
+                  measured_first_graph_bytes, in.extra_resident_verify_pairs,
+                  {.trim_inactive = in.trim_inactive_graphs,
+                   .embed_on_host = in.embed_on_host,
+                   .kv_is_sealed = in.kv_is_sealed})
             : std::size_t{0};
     const std::size_t budget_cap = in.budget_cap_bytes.value_or(0);
     if (in.use_cuda_graphs && in.can_become_direct) {
-        const std::size_t dual_planned_graph_bytes = mem::prepare_graph_bytes(
-            in.num_layers, true, in.has_drafter, in.pool, in.expected_warm_graph_count, true);
-        const std::size_t dual_fill_headroom = mem::elastic_fill_headroom_bytes(
-            dual_planned_graph_bytes, in.spent_graph_bytes, true, true, out.second_graph_est_bytes);
-        const std::size_t dual_cap_headroom =
-            mem::sat_add(dual_fill_headroom, mem::k_dual_cap_safety_bytes);
-        const ElasticFillCeilings dual_ceilings = compute_elastic_fill_ceilings(
+        const std::size_t direct_planned_graph_bytes = mem::prepare_graph_bytes(
+            in.num_layers, true, in.has_drafter, in.pool, in.warm_graphs,
+            {.dual_dispatch = concurrent_dual,
+             .embed_on_host = in.embed_on_host,
+             .kv_is_sealed = in.kv_is_sealed});
+        const std::size_t direct_fill_headroom = mem::sat_add(
+            mem::elastic_fill_headroom_bytes(direct_planned_graph_bytes, in.spent_graph_bytes,
+                                             true, true, out.second_graph_est_bytes),
+            in.reserved_vram_grow_bytes);
+        const std::size_t direct_cap_headroom =
+            mem::sat_add(direct_fill_headroom, mem::k_dual_cap_safety_bytes);
+        const ElasticFillCeilings direct_ceilings = compute_elastic_fill_ceilings(
             in.steady_primary_floor_bytes, budget_cap, in.cur_free_bytes, in.cur_owned_bytes,
-            dual_fill_headroom);
-        std::optional<std::size_t> dual_cap_bytes = dual_ceilings.cap_bytes;
-        if (in.budget_cap_bytes.has_value() && dual_cap_headroom > dual_fill_headroom) {
-            dual_cap_bytes = compute_elastic_fill_ceilings(in.steady_primary_floor_bytes,
-                                                           budget_cap, in.cur_free_bytes,
-                                                           in.cur_owned_bytes, dual_cap_headroom)
-                                 .cap_bytes;
+            direct_fill_headroom);
+        std::optional<std::size_t> direct_cap_bytes = direct_ceilings.cap_bytes;
+        if (in.budget_cap_bytes.has_value() && direct_cap_headroom > direct_fill_headroom) {
+            direct_cap_bytes = compute_elastic_fill_ceilings(in.steady_primary_floor_bytes,
+                                                             budget_cap, in.cur_free_bytes,
+                                                             in.cur_owned_bytes,
+                                                             direct_cap_headroom)
+                                   .cap_bytes;
         }
-        std::size_t direct_fill_avail = mem::sat_sub(in.cur_free_bytes, dual_ceilings.floor_bytes);
-        if (dual_cap_bytes.has_value()) {
+        std::size_t direct_fill_avail =
+            mem::sat_sub(in.cur_free_bytes, direct_ceilings.floor_bytes);
+        if (direct_cap_bytes.has_value()) {
             direct_fill_avail =
-                std::min(direct_fill_avail, mem::sat_sub(*dual_cap_bytes, in.cur_owned_bytes));
+                std::min(direct_fill_avail, mem::sat_sub(*direct_cap_bytes, in.cur_owned_bytes));
+        }
+        out.allow_direct = in.bytes_to_full_direct <= direct_fill_avail;
+    } else if (in.can_become_direct && in.reserved_vram_grow_bytes > 0) {
+        const std::size_t direct_fill_headroom = mem::sat_add(
+            mem::elastic_fill_headroom_bytes(0, in.spent_graph_bytes, false, true, 0),
+            in.reserved_vram_grow_bytes);
+        const ElasticFillCeilings direct_ceilings = compute_elastic_fill_ceilings(
+            in.steady_primary_floor_bytes, budget_cap, in.cur_free_bytes, in.cur_owned_bytes,
+            direct_fill_headroom);
+        std::size_t direct_fill_avail =
+            mem::sat_sub(in.cur_free_bytes, direct_ceilings.floor_bytes);
+        if (direct_ceilings.cap_bytes.has_value()) {
+            direct_fill_avail = std::min(
+                direct_fill_avail, mem::sat_sub(*direct_ceilings.cap_bytes, in.cur_owned_bytes));
         }
         out.allow_direct = in.bytes_to_full_direct <= direct_fill_avail;
     } else {
@@ -119,13 +146,16 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
     out.expects_dual_dispatch =
         in.use_cuda_graphs && in.can_become_direct && out.allow_direct;
     out.planned_graph_bytes = mem::prepare_graph_bytes(
-        in.num_layers, in.use_cuda_graphs, in.has_drafter, in.pool, in.expected_warm_graph_count,
-        out.expects_dual_dispatch);
+        in.num_layers, in.use_cuda_graphs, in.has_drafter, in.pool, in.warm_graphs,
+        {.dual_dispatch = out.expects_dual_dispatch && concurrent_dual,
+         .embed_on_host = in.embed_on_host,
+         .kv_is_sealed = in.kv_is_sealed});
     const std::size_t second_graph_reserve =
         out.expects_dual_dispatch ? out.second_graph_est_bytes : std::size_t{0};
-    out.fill_headroom_bytes = mem::elastic_fill_headroom_bytes(
-        out.planned_graph_bytes, in.spent_graph_bytes, in.use_cuda_graphs, true,
-        second_graph_reserve);
+    out.fill_headroom_bytes = mem::sat_add(
+        mem::elastic_fill_headroom_bytes(out.planned_graph_bytes, in.spent_graph_bytes,
+                                         in.use_cuda_graphs, true, second_graph_reserve),
+        in.reserved_vram_grow_bytes);
     out.cap_headroom_bytes =
         out.expects_dual_dispatch
             ? mem::sat_add(out.fill_headroom_bytes, mem::k_dual_cap_safety_bytes)
@@ -151,7 +181,7 @@ std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages) {
 
 ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
                                   std::span<const KvPlaneSpec> kv_planes,
-                                  std::span<const moe::MoePlaneSpec> moe_planes) {
+                                  std::span<const moe::PlaneSpec> moe_planes) {
     ElasticStepPlan out;
     const auto cur = std::max(0, in.current_mapped_pages);
     const auto floor = std::min(cur, std::max(1, in.init_mapped_pages));
@@ -212,7 +242,7 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         inspect(plane.granularity_bytes);
         auto tail = plane.mapped_bytes;
         const auto base =
-            moe::moe_plane_target_bytes(plane, in.layers[plane.layer_index].floor_slots);
+            moe::plane_target_bytes(plane, in.layers[plane.layer_index].floor_slots);
         if (base > tail) throw std::logic_error("unbacked cache floor");
         for (auto it = plane.chunks.rbegin(); it != plane.chunks.rend() && tail > base; ++it) {
             if (!*it || *it > tail - base) throw std::logic_error("invalid cache tail extent");
@@ -241,7 +271,7 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         };
         for (std::size_t i = 0; i < kv_planes.size(); ++i) append(kv_planes[i], kv_targets[i]);
         for (const auto& plane : moe_planes) {
-            append(plane, moe::moe_plane_target_bytes(plane, out.counts.at(plane.layer_index)));
+            append(plane, moe::plane_target_bytes(plane, out.counts.at(plane.layer_index)));
         }
 
         out.cold_bytes = 0;
@@ -363,7 +393,7 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
 
 std::optional<ElasticStepPlan> plan_largest_fitting_grow(
     const ElasticRequest& base, int min_pages, int max_pages,
-    std::span<const KvPlaneSpec> kv_planes, std::span<const moe::MoePlaneSpec> moe_planes) {
+    std::span<const KvPlaneSpec> kv_planes, std::span<const moe::PlaneSpec> moe_planes) {
     if (min_pages > max_pages) return std::nullopt;
     std::optional<ElasticStepPlan> best;
     int lo = min_pages;
@@ -430,7 +460,7 @@ ElasticCmd step_bisect_moe_restore(const ElasticRequest& req, ElasticState& stat
         retry_in.layers = capped_layers;
         retry_in.budget = state.budget;
         retry_in.reservoir = state.pool;
-        std::vector<moe::MoePlaneSpec> capped_moe(state.moe_planes.begin(), state.moe_planes.end());
+        std::vector<moe::PlaneSpec> capped_moe(state.moe_planes.begin(), state.moe_planes.end());
         for (auto& mp : capped_moe) {
             mp.max_slots = capped_layers[mp.layer_index].max_slots;
         }

@@ -2,6 +2,7 @@
 #include "vision/probe.h"
 
 #include "kernels/dense/dense.h"
+#include "kernels/head/head.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/qwen35/arch.h"
@@ -9,6 +10,7 @@
 #include "models/qwen35/prompt.h"
 #include "seppia/mem.h"
 #include "spec/dflash2/config.h"
+#include "spec/suffix.h"
 #include "spec/window.h"
 
 #include <algorithm>
@@ -23,7 +25,7 @@ spec::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const Model
         return bundle.contains(prefix + "eh_proj.weight") && bundle.contains(prefix + "enorm.weight")
                    ? spec::Kind::mtp : spec::Kind::none;
     }
-    return (bundle.contains("mtp.fc.weight") || weights::probe_ct_nvfp4(bundle, "mtp.fc")) &&
+    return weights::has_weight_stem(bundle, "mtp.fc.weight") &&
                    bundle.contains("mtp.pre_fc_norm_embedding.weight") &&
                    bundle.contains("mtp.layers.0.input_layernorm.weight")
                ? spec::Kind::mtp : spec::Kind::none;
@@ -128,8 +130,8 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     constexpr std::size_t k_align = 256;
     const std::size_t gdn_b =
         static_cast<std::size_t>(std::max(0, gdn_layer_count(cfg))) *
-        (2u * math::align_up(gdn_conv_elems(cfg), std::size_t{64}) +
-         math::align_up(gdn_rec_elems(cfg), std::size_t{64})) *
+        (2u * math::align_up(cfg.gdn_conv_layer_elems(), std::size_t{64}) +
+         math::align_up(cfg.gdn_rec_layer_elems(), std::size_t{64})) *
         sizeof(float);
     const std::size_t full_layers = static_cast<std::size_t>(std::max(0, full_layer_count(cfg)));
     const std::size_t seal_b =
@@ -142,10 +144,6 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
 }
 
 constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema(native_drafter);
-
-spec::Kind drafter_for_path(const std::filesystem::path& path) {
-    return spec::dflash2::is_dflash2_checkpoint(path) ? spec::Kind::dflash2 : spec::Kind::none;
-}
 
 mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
@@ -186,8 +184,8 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const int full_layers = full_layer_count(cfg);
     const std::size_t gdn_ckpt_bytes =
         static_cast<std::size_t>(std::max(0, gdn_layer_count(cfg))) *
-        (2u * math::align_up(gdn_conv_elems(cfg), std::size_t{64}) +
-         math::align_up(gdn_rec_elems(cfg), std::size_t{64})) *
+        (2u * math::align_up(cfg.gdn_conv_layer_elems(), std::size_t{64}) +
+         math::align_up(cfg.gdn_rec_layer_elems(), std::size_t{64})) *
         sizeof(float);
     const std::size_t seal_verify_extra =
         static_cast<std::size_t>(std::max(0, full_layers)) * 2u *
@@ -209,16 +207,18 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
             .min_prefill_chunk_tokens = min_prefill_chunk,
         },
         eff);
-    const kv::Format probe_kv_fmt =
-        supports_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
     if (cfg.has_mtp && in.has_drafter && fp.drafter.native == spec::Kind::mtp) {
         const int page_toks = kernels::attn::k_kv_page_tokens;
-        const KvPlaneBytes mtp_pb = layer_kv_bytes(probe_kv_fmt, page_toks, cfg);
+        const kv::Format mtp_kv_fmt = in.facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16;
+        const KvPlaneBytes mtp_pb = layer_kv_bytes(mtp_kv_fmt, page_toks, cfg);
         const std::size_t mtp_page_bytes = mtp_pb.k + mtp_pb.v + mtp_pb.aux;
-        const std::size_t pending_h_bytes =
-            static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t);
+        const std::size_t hidden_u = static_cast<std::size_t>(std::max(1, cfg.hidden));
+        const std::size_t pending_h_bytes = hidden_u * sizeof(uint16_t);
+        const int mtp_fitted_ctx =
+            (in.profile.ctx.tokens > 0) ? std::max(16, in.profile.ctx.tokens)
+                                        : std::max(16, cfg.max_position_embeddings);
         const spec::MtpFootprintPlan mtp_plan = spec::plan_mtp_footprint(spec::MtpFootprintSpec{
-            .fitted_ctx_tokens = std::max(16, cfg.max_position_embeddings),
+            .fitted_ctx_tokens = mtp_fitted_ctx,
             .min_ctx_tokens = 16,
             .page_tokens = page_toks,
             .bytes_per_page = mtp_page_bytes,
@@ -230,6 +230,61 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         });
         fp.drafter.max_neural_slots = mtp_plan.max_neural_slots;
         fp.drafter.neural_slot_bytes = mtp_plan.extra_slot_bytes;
+
+        const std::size_t slot0_pages =
+            static_cast<std::size_t>(std::max(1, mtp_plan.ring.slot0_ctx_tokens / page_toks));
+        const std::size_t mtp_slot0_bytes =
+            math::align_up(slot0_pages * mtp_pb.k, spec::k_mtp_pool_align_bytes) +
+            math::align_up(slot0_pages * mtp_pb.v, spec::k_mtp_pool_align_bytes) +
+            math::align_up(slot0_pages * mtp_pb.aux, spec::k_mtp_pool_align_bytes) +
+            math::align_up(pending_h_bytes, spec::k_mtp_pool_align_bytes) +
+            math::align_up(slot0_pages * sizeof(int32_t), spec::k_mtp_pool_align_bytes);
+        const int max_mtp_steps = std::max(1, k_max_decode_m - 1);
+        const std::size_t mtp_fixed_bytes =
+            2u * math::align_up(static_cast<std::size_t>(spec::k_mtp_max_batch_slots) * hidden_u *
+                                    sizeof(uint16_t),
+                                weights::k_align_bytes) +
+            math::align_up(static_cast<std::size_t>(std::max(max_mtp_steps,
+                                                             spec::k_suffix_max_tokens)) *
+                               sizeof(int32_t),
+                           weights::k_align_bytes) +
+            math::align_up(static_cast<std::size_t>(max_mtp_steps) *
+                               static_cast<std::size_t>(kernels::head::k_max_sparse_topk) *
+                               (sizeof(int32_t) + sizeof(float)),
+                           weights::k_align_bytes) +
+            weights::k_align_bytes;
+        const std::size_t qg_dim =
+            static_cast<std::size_t>(std::max(1, cfg.q_heads * cfg.head_dim * 2));
+        const std::size_t kv_dim =
+            static_cast<std::size_t>(std::max(1, cfg.kv_heads * cfg.head_dim));
+        const std::size_t exec_m = static_cast<std::size_t>(spec::k_mtp_max_batch_slots);
+        const std::size_t vocab_u = static_cast<std::size_t>(std::max(0, cfg.vocab_size));
+        const std::size_t gqa_items =
+            exec_m * static_cast<std::size_t>(std::max(1, cfg.q_heads)) * std::size_t{32};
+        const std::size_t gqa_partials_bytes = math::align_up(
+            gqa_items *
+                (static_cast<std::size_t>(std::max(1, cfg.head_dim)) * sizeof(float) +
+                 2u * sizeof(float)),
+            std::size_t{256});
+        const std::size_t step_peak_bytes =
+            exec_m * (6u * hidden_u + qg_dim + 2u * kv_dim) * sizeof(uint16_t) +
+            exec_m * vocab_u * sizeof(float) +
+            exec_m * static_cast<std::size_t>(kernels::head::k_max_sparse_topk) *
+                (sizeof(int32_t) + sizeof(float)) +
+            gqa_partials_bytes;
+        const std::size_t kv_m =
+            static_cast<std::size_t>(std::max(128, spec::k_mtp_max_batch_observe_rows));
+        const std::size_t kv_peak_bytes =
+            kv_m * (7u * hidden_u + qg_dim + 4u * kv_dim) * sizeof(uint16_t) +
+            2u * hidden_u * hidden_u * sizeof(uint16_t);
+        const std::size_t mtp_scratch_bytes =
+            math::align_up(std::max(step_peak_bytes, kv_peak_bytes), weights::k_align_bytes);
+        const std::size_t mtp_runtime_bytes =
+            mem::sat_add(mtp_slot0_bytes, mem::sat_add(mtp_fixed_bytes, mtp_scratch_bytes));
+        fp.drafter.storage = mem::WorkingSet{
+            mem::sat_add(fp.drafter.storage.minimum_bytes, mtp_runtime_bytes),
+            mem::sat_add(fp.drafter.storage.preferred_bytes, mtp_runtime_bytes),
+        };
     }
     const bool embed_on_host = eff.weight_policy && eff.weight_policy->is_embed_host;
     const FixedArenaLayout fixed =
@@ -246,6 +301,13 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         std::max<std::size_t>(fp.decode_scratch_bytes,
                               mem::sat_add(decode_base,
                                             mem::sat_add(fixed.total_bytes, sampler_single_logits)));
+    const bool has_taps =
+        in.has_drafter && (fp.drafter.tap_count > 0 || fp.drafter.native != spec::Kind::mtp);
+    fp.warm_graphs = warm_graph_profile({
+        .has_drafter = in.has_drafter,
+        .record_taps = has_taps,
+        .use_trees = has_taps,
+    });
     return fp;
 }
 
@@ -310,11 +372,12 @@ const Family& family() noexcept {
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
+                .max_dflash2_cascade_passes = 2,
                 .batch = {.max_slots = 64, .recommended_max_slots = 32,
                           .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = k_max_step_rows},
             },
-        .drafter_for_path = &drafter_for_path,
+        .drafter_for_path = &models::dflash2_drafter_for_path,
         .probe_vision = &probe_vision_merger,
     };
     return k_family;

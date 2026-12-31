@@ -129,8 +129,8 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     constexpr std::size_t k_align = 256;
     const std::size_t gdn_b =
         static_cast<std::size_t>(std::max(0, num_gdn_layers(cfg))) *
-        (2u * math::align_up(gdn_conv_layer_elems(cfg), std::size_t{64}) +
-         math::align_up(gdn_rec_layer_elems(cfg), std::size_t{64})) *
+        (2u * math::align_up(cfg.gdn_conv_layer_elems(), std::size_t{64}) +
+         math::align_up(cfg.gdn_rec_layer_elems(), std::size_t{64})) *
         sizeof(float);
     const std::size_t ple_b =
         has_ple ? math::align_up(ple_conv_state_bytes(cfg) / sizeof(float), std::size_t{64}) *
@@ -155,10 +155,6 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
 }
 
 constexpr TensorNamingSchema k_qwen4_schema = standard_tensor_schema(native_drafter);
-
-spec::Kind drafter_for_path(const std::filesystem::path& path) {
-    return spec::dflash2::is_dflash2_checkpoint(path) ? spec::Kind::dflash2 : spec::Kind::none;
-}
 
 void measure_ple(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg, mem::ModelFootprint& fp) {
     if (cfg.ple_layer_idx < 0) return;
@@ -315,7 +311,7 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             .min_verify_rows = in.has_drafter ? k_tight_gdn_stash_rows : 0,
         },
         eff);
-    const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
+    const kv::Format probe_kv_fmt = kv::is_supported_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
     if (cfg.has_mtp && in.has_drafter && fp.drafter.native == spec::Kind::mtp) {
@@ -390,7 +386,15 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         mem::sat_add(mem::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),
         mem::sat_add(seppia::kernels::dense::q8_workspace_bytes(), fixed_sampler_and_spec_io_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
-    fp.expected_warm_graph_count = in.has_drafter ? 114 : 0;
+    const bool has_taps =
+        in.has_drafter && (fp.drafter.tap_count > 0 || fp.drafter.native != spec::Kind::mtp);
+    fp.warm_graphs = warm_graph_profile({
+        .has_drafter = in.has_drafter,
+        .record_taps = has_taps,
+        .use_trees = has_taps,
+        .has_sparse_attn = num_full_layers(cfg) > 0,
+        .staged_ple = has_ple && !ple_uva_expected,
+    });
     return fp;
 }
 
@@ -409,11 +413,12 @@ std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv
     const std::size_t stash_row = gdn_stash_row_bytes(cfg, kv_fmt, has_ple);
     const std::size_t logits_row =
         static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+    const std::size_t step_scratch_row = decode_scratch_row_bytes(cfg);
     const std::size_t taps_row =
         num_taps > 0 ? static_cast<std::size_t>(num_taps) * static_cast<std::size_t>(hidden) *
                            sizeof(uint16_t)
                      : std::size_t{0};
-    return stash_row + logits_row + taps_row;
+    return stash_row + logits_row + step_scratch_row + taps_row;
 }
 
 const Family& family() noexcept {
@@ -447,7 +452,7 @@ const Family& family() noexcept {
                           .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = k_max_step_rows},
             },
-        .drafter_for_path = &drafter_for_path,
+        .drafter_for_path = &models::dflash2_drafter_for_path,
         .probe_vision = &probe_vision_merger,
     };
     return k_family;

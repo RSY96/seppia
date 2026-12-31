@@ -2850,7 +2850,13 @@ void test_embedded_drafter_discovery() {
         const auto disabled = plan_model_memory(off, detected, hw);
         SEPPIA_TEST_CHECK(automatic.plan.is_feasible && disabled.plan.is_feasible);
         SEPPIA_TEST_EQ(automatic.has_drafter(), embedded);
-        SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, embedded ? 256u * count : 0u);
+        if (!embedded) {
+            SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, 0u);
+        } else if (!detected.config.has_mtp) {
+            SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, 256u * count);
+        } else {
+            SEPPIA_TEST_CHECK(automatic.footprint.drafter.storage.minimum_bytes > 256u * count);
+        }
         SEPPIA_TEST_EQ(disabled.footprint.drafter.storage.minimum_bytes, 0u);
         for (const bool with_suffix : {false, true}) {
             auto requested = opts;
@@ -3302,6 +3308,24 @@ void test_safetensors_drafter_diagnostics() {
     }
 }
 
+void test_resolve_options_vram_budget_prefill_chunk() {
+    gpu::Facts f5090 = test_fixtures::make_gpu_by_vram(32).facts;
+    gpu::Facts fpro6000 = test_fixtures::make_gpu_by_vram(96).facts;
+    for (const gpu::Facts& facts : {f5090, fpro6000}) {
+        Options opts{};
+        const ResolvedOptions unbudgeted = resolve_options(opts, facts);
+        SEPPIA_TEST_EQ(unbudgeted.profile.prefill_chunk_tokens, 8192);
+
+        opts.vram_budget_bytes = std::size_t{20} << 30;
+        const ResolvedOptions budgeted = resolve_options(opts, facts);
+        SEPPIA_TEST_EQ(budgeted.profile.prefill_chunk_tokens, 2048);
+
+        opts.overrides.prefill_chunk_tokens = 4096;
+        const ResolvedOptions explicit_chunk = resolve_options(opts, facts);
+        SEPPIA_TEST_EQ(explicit_chunk.profile.prefill_chunk_tokens, 4096);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3338,5 +3362,6 @@ int main() {
         test_build_runtime_config_ple_io_propagation();
         test_kv_resident_cli_and_options();
         test_safetensors_drafter_diagnostics();
+        test_resolve_options_vram_budget_prefill_chunk();
     });
 }

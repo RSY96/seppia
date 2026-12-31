@@ -143,7 +143,7 @@ struct LinearDispatchArgs {
     const QuantAct* prefill_act = nullptr;
     bool allow_block_scaled_lt = true;
     bool allow_native_wide = true;
-    bool prefer_a16_decode = true;
+    bool prefer_a16_decode = false;
 };
 
 struct HeadDispatchArgs {
@@ -177,10 +177,16 @@ struct MlpDispatchArgs {
     const gpu::Facts& facts;
     const gpu::Paths& paths;
     bool allow_native_wide = true;
-    bool prefer_a16_decode = true;
+    bool prefer_a16_decode = false;
+};
+
+struct LinearStepPlan {
+    LinearPath path = LinearPath::bf16_dequant;
+    int step = 0;
 };
 
 LinearPath pick_linear_path(const LinearDispatchArgs& args) noexcept;
+LinearStepPlan pick_linear_step(const LinearDispatchArgs& args, int max_chunk_rows) noexcept;
 HeadPath pick_head_path(const HeadDispatchArgs& args) noexcept;
 PrefillGemmKind pick_moe_path(const MoeDispatchArgs& args) noexcept;
 SplitMlpPath pick_mlp_path(const MlpDispatchArgs& args) noexcept;
@@ -191,7 +197,8 @@ weights::ActMode preferred_quant_act_kind(const weights::Dense& w, int rows,
 
 bool supports_fused_quant_act(const weights::Dense& w, int rows, weights::ActMode kind,
                               const gpu::Facts& facts, const gpu::Paths& paths,
-                              bool allow_block_scaled_lt = true) noexcept;
+                              bool allow_block_scaled_lt = true,
+                              bool prefer_a16_decode = false) noexcept;
 
 enum class HeadSamplePath : std::uint8_t {
     dense_logits = 0,

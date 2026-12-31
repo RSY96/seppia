@@ -232,21 +232,24 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
 
     const gpu::Facts& facts = detail::resolve_facts(lin.facts);
     const gpu::Paths& paths = detail::resolve_paths(lin.paths);
-    const int step = has_prefill_act ? rows : detail::effective_chunk(rows, lin.chunk_rows);
+    const int init_step = has_prefill_act ? rows : detail::effective_chunk(rows, lin.chunk_rows);
     const bool x_aligned16 =
         c.is_measuring() || norm.active() || (reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u;
     const bool allow_block_scaled_lt =
-        c.is_measuring() ? true : can_block_scaled_lt(lin.w, step, facts);
-    const LinearPath path =
-        pick_linear_path({.w = lin.w,
-                          .rows = step,
+        c.is_measuring() ? true : can_block_scaled_lt(lin.w, init_step, facts);
+    const LinearStepPlan plan =
+        pick_linear_step({.w = lin.w,
+                          .rows = rows,
                           .facts = facts,
                           .paths = paths,
                           .x_aligned16 = x_aligned16,
                           .prefill_act = has_prefill_act ? prefill_act : nullptr,
                           .allow_block_scaled_lt = allow_block_scaled_lt,
                           .allow_native_wide = lin.allow_native_wide,
-                          .prefer_a16_decode = lin.prefer_a16_decode});
+                          .prefer_a16_decode = lin.prefer_a16_decode},
+                         lin.chunk_rows);
+    const int step = plan.step;
+    const LinearPath path = plan.path;
 
     const bool reuse_prequant = uses_prequant_act(path, lin.w, has_prefill_act ? prefill_act : nullptr);
     if (has_prefill_act && !reuse_prequant) {
@@ -258,8 +261,7 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
     const bool fuse_sqrelu = (epi.kind == kernels::dense::DenseEpilogueKind::squared_relu_tanh) &&
                              (out_kind == detail::OutKind::write_y) && fuse_epi;
     const kernels::dense::DenseEpilogue kernel_epi =
-        fuse_add_h ? kernels::dense::DenseEpilogue{kernels::dense::DenseEpilogueKind::add_residual,
-                                                   0.0f}
+        fuse_add_h ? kernels::dense::DenseEpilogue{.kind = kernels::dense::DenseEpilogueKind::add_residual}
                    : (fuse_sqrelu ? epi : kernels::dense::DenseEpilogue{});
     const bool need_y_tmp =
         out_kind == detail::OutKind::add_h && !fuse_add_h &&
@@ -454,12 +456,21 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
             return;
         }
         case LinearPath::small_gemm_q8: {
-            for (int r0 = 0; r0 < rows; r0 += step) {
+            const int decode_strip =
+                lin.prefer_a16_decode
+                    ? (kernel_epi.kind != kernels::dense::DenseEpilogueKind::none
+                           ? 16
+                           : kernels::dense::k_max_batch_decode_m)
+                    : 0;
+            const int eff_step = (decode_strip > 0) ? std::min(step, decode_strip) : step;
+            const bool strip_reuse_prequant = reuse_prequant && (eff_step >= rows);
+            for (int r0 = 0; r0 < rows; r0 += eff_step) {
                 auto tmp = c.scope();
-                const int n = std::min(step, rows - r0);
+                const int n = std::min(eff_step, rows - r0);
                 auto norm_tmp = norm.active() ? c.alloc<Bf16>(n, in_cols) : Tensor<Bf16>{};
                 auto y_tmp = need_y_tmp ? c.alloc<Bf16>(n, out_cols) : Tensor<Bf16>{};
-                auto qws = reuse_prequant
+                const bool use_gemv = (decode_strip > 0) && (n <= kernels::dense::k_max_decode_m);
+                auto qws = (strip_reuse_prequant || use_gemv)
                                ? Workspace{}
                                : c.alloc_ws(kernels::dense::small_gemm_q8_scratch_bytes(n, in_cols));
                 if (c.is_measuring()) continue;
@@ -467,12 +478,17 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
                 auto slice_dst = dst_buf.slice(r0, n);
                 auto gemm_dst =
                     (out_kind == detail::OutKind::write_y || fuse_add_h) ? slice_dst : y_tmp;
-                if (!reuse_prequant) require_bf16_source();
-                kernels::dense::small_gemm_bf16(
-                    in.data, n, in_cols, lin.w, gemm_dst.data,
-                    reuse_prequant ? const_cast<void*>(prefill_act->data) : qws.data,
-                    reuse_prequant ? prefill_act->ws_bytes : qws.bytes, reuse_prequant, facts,
-                    paths, c.stream, kernel_epi, c.q8_ws);
+                if (!strip_reuse_prequant) require_bf16_source();
+                if (use_gemv) {
+                    kernels::dense::gemv_bf16(in.data, n, in_cols, lin.w, gemm_dst.data, facts,
+                                              paths, c.stream, kernel_epi, c.q8_ws);
+                } else {
+                    kernels::dense::small_gemm_bf16(
+                        in.data, n, in_cols, lin.w, gemm_dst.data,
+                        strip_reuse_prequant ? const_cast<void*>(prefill_act->data) : qws.data,
+                        strip_reuse_prequant ? prefill_act->ws_bytes : qws.bytes,
+                        strip_reuse_prequant, facts, paths, c.stream, kernel_epi, c.q8_ws);
+                }
                 apply_post_epilogue(lin, c, gemm_dst, slice_dst, y_tmp, n, out_kind, epi,
                                     fuse_add_h, fuse_sqrelu);
             }
@@ -1030,7 +1046,7 @@ bool prepare_shared_q8(Ctx& c, Tensor<const Bf16> x,
 
 void run_dense_proj(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tensor<Bf16> out,
                     const gpu::Facts& facts, const gpu::Paths& paths, bool x_q8_ready,
-                    int q8_slot) {
+                    int q8_slot, bool prefer_a16_decode) {
     const int m = x.rows;
     if (m <= 0) return;
     if (x_q8_ready && kernels::dense::can_prepare_q8_1(w, m)) {
@@ -1040,7 +1056,8 @@ void run_dense_proj(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tenso
         }
         return;
     }
-    const Linear lin{w, nullptr, &facts, &paths};
+    Linear lin{w, nullptr, &facts, &paths};
+    lin.prefer_a16_decode = prefer_a16_decode;
     lin.forward(c, x, out);
 }
 

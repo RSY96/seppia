@@ -218,8 +218,6 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                                                         : nn::GqaTail::full),
                 .q8_in = nn::Q8Input::none,
                 .allow_direct_kv_store = true,
-                .prefer_a16_decode = !is_prefill,
-                .nvfp4_batched_chunk_rows = seppia::kernels::dense::k_mx_mma_max_m,
                 .pos0 = pos0,
                 .pos_dev = pos_dev,
                 .kv_len = pos0 + active_rows,
@@ -547,9 +545,10 @@ std::size_t Model::measure_prefill_scratch_bytes(int target) const {
     };
     std::size_t need = 4096;
     for (int p = 1; p <= t; ++p) {
+        const int probe_pos0 = kv::is_sealed(kv_.format) ? std::max(0, kv_.max_ctx - p) : 0;
         nn::Ctx m = nn::Ctx::measure();
-        forward_step(m, 0, p, arch_.sliding_window_tokens, nullptr, nullptr, nullptr, nullptr, 1,
-                     true, false, nullptr, 0, false, true, ha, nullptr, 0);
+        forward_step(m, probe_pos0, p, arch_.sliding_window_tokens, nullptr, nullptr, nullptr,
+                     nullptr, 1, true, false, nullptr, 0, false, true, ha, nullptr, 0);
         need = std::max(need, m.total_bytes());
     }
     return need;
@@ -863,7 +862,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const bool taps = drafter_ && num_taps_ > 0 && dev_taps_ != nullptr;
     const bool trees =
         drafter_ && drafter_->supports_tree_mode() && batch_spec().supports_batch_trees;
-    models::WarmFlags warm_flags = models::k_warm_topk_verify | models::k_warm_seal_after;
+    models::WarmFlags warm_flags = k_base_warm_flags;
     if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
     if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;

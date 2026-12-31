@@ -64,9 +64,6 @@ inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = nn::k_max_active_slots + nn::k_max_checkpoint_slots;
 inline constexpr int k_evict_tree_m = spec::DraftCostModel::k_evict_tree_rows;
 inline constexpr int k_step_graph_cache_cap = 256;
-inline constexpr std::array<uint8_t, 19> k_step_row_buckets = {
-    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
-static_assert(k_step_row_buckets.back() == k_max_step_rows);
 
 constexpr uint8_t step_row_bucket_for(int rows) noexcept {
     if (rows <= 1) return 1;
@@ -150,8 +147,8 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::unique_ptr<moe::SpillMoe> spill_moe;
-    moe::MoeCache moe_cache;
+    std::unique_ptr<moe::Spill> spill_moe;
+    moe::Cache moe_cache;
     int moe_host_layers = 0;
     weights::Dense embed{};
     const float* final_norm = nullptr;
@@ -222,7 +219,7 @@ class Model final : public models::Model {
 
     void run_dense_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const weights::Dense& w,
                         nn::Tensor<__nv_bfloat16> out, bool x_q8_ready = false,
-                        int q8_slot = 0) const;
+                        int q8_slot = 0, bool prefer_a16_decode = false) const;
     void run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> h, const float* next_norm_w,
                        nn::Tensor<__nv_bfloat16> next_norm_out, bool is_prefill,
@@ -431,7 +428,7 @@ class Model final : public models::Model {
     std::array<Stream, 1> aux_sync_streams_{nullptr};
 
     cuda::DmaBatch dma_batch_;
-    moe::SpillMoe::PrefillScope* active_spill_prefill_ = nullptr;
+    moe::Spill::PrefillScope* active_spill_prefill_ = nullptr;
     int pending_spill_settle_rows_ = 0;
     cuda::L2Persist l2_persist_;
 

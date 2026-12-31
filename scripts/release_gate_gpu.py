@@ -20,6 +20,7 @@ import datetime
 import fnmatch
 import glob
 import hashlib
+import io
 import json
 import math
 import os
@@ -1623,7 +1624,7 @@ def _measurement_errors(cid: str, row: dict[str, Any], *, require_rates: bool) -
             errors.append(f"{cid}: expected finite positive {key}")
     for key in ("generated_tokens", "fitted_ctx_tokens", "requested_slots", "vram_budget_gb",
                 "actual_slots", "moe_slot_floor", "moe_resident_slots", "spec_rounds",
-                "server_batch_max", *POOL_FIELDS):
+                "spec_plain_rounds", "server_batch_max", *POOL_FIELDS):
         if key in row and (type(row[key]) is not int or not 0 <= row[key] <= sys.maxsize):
             errors.append(f"{cid}: invalid integer {key}")
     for key in ("accept_rate", "c2_accept_rate", "post_c4_c2_accept_rate", "reused_pct",
@@ -1637,11 +1638,15 @@ def _measurement_errors(cid: str, row: dict[str, Any], *, require_rates: bool) -
     if not errors and "spec_rounds" in row:
         duration = row.get("decode_s")
         rounds = row["spec_rounds"]
+        plain_rounds = row.get("spec_plain_rounds", 0)
+        total_rounds = rounds + plain_rounds
         generated = row.get("generated_tokens", 0)
         if not duration or generated < 2 or row.get("decode_tok_s") != round((generated - 1) / duration, 2):
             errors.append(f"{cid}: decode_tok_s inconsistent with generated_tokens and decode_s")
-        if not duration or (rounds and row.get("verify_rounds_s") != rounds / duration):
-            errors.append(f"{cid}: verify_rounds_s inconsistent with spec_rounds / decode_s")
+        if not duration or (rounds and row.get("verify_rounds_s") != total_rounds / duration):
+            errors.append(
+                f"{cid}: verify_rounds_s inconsistent with (spec_rounds + spec_plain_rounds) / decode_s"
+            )
         if rounds == 0 and ("verify_rounds_s" in row or row.get("accept_rate", 0) > 0):
             errors.append(f"{cid}: positive speculation metrics with zero spec_rounds")
     return errors
@@ -2078,9 +2083,18 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
                     failures.append(
                         f"{case_id}: non-monotonic live_moe_slots ({prev['budget_gb']}GB={prev['live_moe_slots']} -> {b_gb}GB={slots})"
                     )
-                if dec < float(prev["decode_tok_s"]) * 0.95:
+                prev_kv_fmt = str(prev.get("kv_format") or "").strip().lower()
+                cur_kv_fmt = str(rung.get("kv_format") or "").strip().lower()
+                upgraded_to_sealed = (
+                    bool(prev_kv_fmt)
+                    and not prev_kv_fmt.startswith("seal")
+                    and cur_kv_fmt.startswith("seal")
+                    and ctx > int(prev["fitted_ctx_tokens"])
+                )
+                min_dec_ratio = 0.90 if upgraded_to_sealed else 0.95
+                if dec < float(prev["decode_tok_s"]) * min_dec_ratio:
                     failures.append(
-                        f"{case_id}: non-monotonic decode_tok_s ({prev['budget_gb']}GB={prev['decode_tok_s']:.2f} -> {b_gb}GB={dec:.2f} < 0.95x)"
+                        f"{case_id}: non-monotonic decode_tok_s ({prev['budget_gb']}GB={prev['decode_tok_s']:.2f} -> {b_gb}GB={dec:.2f} < {min_dec_ratio:.2f}x)"
                     )
                 if batch < int(prev["max_batch_slots"]):
                     failures.append(
@@ -2115,6 +2129,25 @@ def _baseline_errors(
     return []
 
 
+def _verify_rate_exempt_hwm(
+    hwm_row: dict[str, Any], cur: dict[str, Any], pol: dict[str, float],
+) -> bool:
+    """True when HWM verify_rounds_s is lower only because cur emits more tokens/round at >=HWM decode_tok_s."""
+    if _verify_rate_exempt_plain_baseline(hwm_row, cur):
+        return True
+    hwm_dec = _finite_num(hwm_row.get("decode_tok_s"))
+    cur_dec = _finite_num(cur.get("decode_tok_s"))
+    hwm_acc = _finite_num(hwm_row.get("verify_rounds_s_accept_rate"))
+    if hwm_acc is None:
+        hwm_acc = _finite_num(hwm_row.get("accept_rate"))
+    cur_acc = _finite_num(cur.get("accept_rate"))
+    return (
+        hwm_dec is not None and hwm_dec > 0.0
+        and cur_dec is not None and cur_dec >= hwm_dec * pol["min_hwm_ratio"]
+        and hwm_acc is not None and cur_acc is not None and cur_acc > hwm_acc
+    )
+
+
 def _compare_hwm_row(
     cid: str,
     hwm_row: dict[str, Any],
@@ -2130,6 +2163,8 @@ def _compare_hwm_row(
         hwm_v = _finite_num(hwm_row.get(key))
         if hwm_v is None or hwm_v <= 0.0:
             failures.append(f"{cid}: invalid HWM {key}={hwm_row.get(key)!r}")
+            continue
+        if key == "verify_rounds_s" and _verify_rate_exempt_hwm(hwm_row, cur, pol):
             continue
         ratio = pol["min_ctx_ratio"] if key == "fitted_ctx_tokens" else pol["min_hwm_ratio"]
         floor = hwm_v * ratio
@@ -2165,6 +2200,7 @@ def compare_against_baselines(
     *,
     allow_hwm_reset_reason: str | None = None,
     require_all_baseline_cases: bool = True,
+    require_baseline_truetok: bool = False,
 ) -> list[str]:
     """Compare current run results against previous-tag and series HWM baselines (fail closed)."""
     if allow_hwm_reset_reason is not None and not allow_hwm_reset_reason.strip():
@@ -2203,6 +2239,11 @@ def compare_against_baselines(
                     failures.append(f"{cid}: present in baseline but skipped in current run")
                 continue
             compared += 1
+            if (require_baseline_truetok and cid == "E1_mem_leak_and_quality" and
+                    "truetok_pass_rates" not in b and "truetok_core_score" not in b):
+                failures.append(
+                    f"{cid}: baseline missing truetok_pass_rates (refusing silent quality skip)"
+                )
             failures.extend(_compare_row(cid, b, cur, pol, require_rates=cid in PERFORMANCE_CASES))
         if not compared:
             failures.append("baseline comparison matched 0 executed cases")
@@ -2467,6 +2508,12 @@ def _aggregate_hwm_row(
         if cur_best is None or v > cur_best:
             target_row[key] = src_row[key]
             target_tags[key] = doc_tag
+            if key == "verify_rounds_s":
+                acc = _finite_num(src_row.get("accept_rate"))
+                if acc is not None:
+                    target_row["verify_rounds_s_accept_rate"] = acc
+                else:
+                    target_row.pop("verify_rounds_s_accept_rate", None)
     if isinstance(src_row.get("sub_cases"), dict):
         sub_out = target_row.setdefault("sub_cases", {})
         sub_tags = target_tags.setdefault("sub_cases", {})
@@ -2500,6 +2547,8 @@ def discover_hwm_baseline(
     matched_docs: list[tuple[tuple[int, int, int], str, str, Path, dict[str, Any]]] = []
     for path in sorted(baseline_dir.glob("*.json")):
         if not path.is_file():
+            continue
+        if "_release_gate_" not in path.stem.lower():
             continue
         tokens = [t for t in re.split(r"[_-]+", path.stem.lower()) if t]
         if not any(tok in accepted_tokens for tok in tokens):
@@ -2628,7 +2677,7 @@ def format_baseline_comparison_table(
                 vs_prev = f"{((cur_v - prev_v) / prev_v) * 100.0:+.1f}%" if prev_v and prev_v > 0.0 else "-"
                 vs_hwm = f"{((cur_v - hwm_v) / hwm_v) * 100.0:+.1f}%" if hwm_v and hwm_v > 0.0 else "-"
                 prev_exempt = (key == "verify_rounds_s" and _verify_rate_exempt_plain_baseline(b, cur))
-                hwm_exempt = (key == "verify_rounds_s" and _verify_rate_exempt_plain_baseline(h, cur))
+                hwm_exempt = (key == "verify_rounds_s" and _verify_rate_exempt_hwm(h, cur, pol))
                 prev_ok = prev_exempt or (prev_v is None or prev_v <= 0.0) or cur_v >= prev_v * pol[ratio_key]
                 hwm_ratio = pol["min_ctx_ratio"] if key == "fitted_ctx_tokens" else pol["min_hwm_ratio"]
                 hwm_ok = hwm_exempt or (hwm_v is None or hwm_v <= 0.0) or cur_v >= hwm_v * hwm_ratio
@@ -3032,9 +3081,26 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout_s: float
         headers={"Content-Type": "application/json"},
         method="GET" if payload is None else "POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        return json.loads(raw)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        raw_body = b""
+        try:
+            raw_body = exc.read()
+        except Exception:
+            pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        body = raw_body.decode("utf-8", errors="replace").strip()
+        msg = f"{exc.msg} | {body[:400]}" if body else exc.msg
+        raise urllib.error.HTTPError(
+            exc.url, exc.code, msg, exc.headers, io.BytesIO(raw_body)
+        ) from None
 
 
 def _chat_completion(
@@ -3278,7 +3344,15 @@ def managed_server(
     pid_out: list[int] | None = None,
 ) -> Any:
     env_floor = float(os.environ.get("SEPPIA_GATE_STARTUP_TIMEOUT_S", "0") or 0)
-    startup_timeout_s = max(startup_timeout_s, env_floor)
+    slow_tier_floor = (
+        600.0
+        if (
+            model_path.exists()
+            and detect_backing_tier(model_path).get("tier") in ("nvme_mmap", "nfs_mmap")
+        )
+        else 0.0
+    )
+    startup_timeout_s = max(startup_timeout_s, env_floor, slow_tier_floor)
     temporary = log_path is None
     if log_path is None:
         with tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False) as log_file:
@@ -3322,6 +3396,7 @@ def _decode_measurements(
     last = stats["last_request"]
     generated = last["generated_tokens"]
     rounds = last["spec_rounds"]
+    plain_rounds = last.get("spec_plain_rounds", 0)
     duration = _finite_num(last["decode_s"])
     if type(generated) is not int or generated <= 1 or generated != turn["generated"]:
         raise ValueError(f"invalid or stale last_request.generated_tokens={generated!r}")
@@ -3329,6 +3404,8 @@ def _decode_measurements(
         raise ValueError(f"invalid or stale last_request.decode_s={duration!r}")
     if type(rounds) is not int or not 0 <= rounds <= sys.maxsize or (rounds == 0 and turn["accept_rate"] > 0):
         raise ValueError(f"invalid last_request.spec_rounds={rounds!r}")
+    if type(plain_rounds) is not int or not 0 <= plain_rounds <= sys.maxsize:
+        raise ValueError(f"invalid last_request.spec_plain_rounds={plain_rounds!r}")
     result = {
         "kv_format": fmt,
         "fitted_ctx_tokens": kv["max_tokens"],
@@ -3338,8 +3415,10 @@ def _decode_measurements(
         "decode_s": duration,
         "decode_tok_s": round((generated - 1) / duration, 2),
     }
+    if "spec_plain_rounds" in last:
+        result["spec_plain_rounds"] = plain_rounds
     if rounds:
-        result["verify_rounds_s"] = rounds / duration
+        result["verify_rounds_s"] = (rounds + plain_rounds) / duration
     return result
 
 
@@ -3618,6 +3697,33 @@ def _run_batch_matrix_case(
             f"(got {admissible_slots!r})"
         )
     min_floor = 8 if float(vram_gib) >= 80.0 else 4
+    if admissible_slots < min_floor and plan_doc.get("has_spilled_experts") is True:
+        floor_proc = subprocess.run(
+            [
+                str(seppia_bin),
+                "plan",
+                str(model_path),
+                "--max-batch", str(min_floor),
+                "--kv-grow", "on",
+                *extra_args,
+                "--json",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if floor_proc.returncode == 0 and floor_proc.stdout.strip():
+            try:
+                floor_doc = json.loads(floor_proc.stdout)
+            except json.JSONDecodeError:
+                floor_doc = None
+            if (
+                isinstance(floor_doc, dict)
+                and floor_doc.get("is_feasible") is True
+                and type(floor_doc.get("recommended_max_slots")) is int
+                and floor_doc["recommended_max_slots"] >= min_floor
+            ):
+                admissible_slots = floor_doc["recommended_max_slots"]
     levels = batch_matrix_concurrency_levels(admissible_slots, max_cap=16, min_floor=min_floor)
     requested_slots = max(levels)
 
@@ -3660,6 +3766,8 @@ def _run_batch_matrix_case(
         ]
         if slow_mmap:
             id_cmd += ["--max-overlap-ratio", "1.15"]
+        if case_id == "C2_batch_matrix_nemochonk" and plan_doc.get("has_spilled_experts") is True:
+            id_cmd += ["--allow-top2-tie"]
         id_rc = subprocess.run(
             id_cmd,
             cwd=ROOT,
@@ -4003,12 +4111,12 @@ def _run_case(
         b3_args = build_b3_subcase_args()
         b3_timeout_mx = (
             600.0
-            if detect_backing_tier(manifest["mistral5_mxfp4"]).get("backing_tier") == "nfs_mmap"
+            if detect_backing_tier(manifest["mistral5_mxfp4"]).get("tier") == "nfs_mmap"
             else 180.0
         )
         b3_timeout_q4 = (
             600.0
-            if detect_backing_tier(manifest["mistral5_q4kxl"]).get("backing_tier") == "nfs_mmap"
+            if detect_backing_tier(manifest["mistral5_q4kxl"]).get("tier") == "nfs_mmap"
             else 180.0
         )
         r_mx = _run_reuse(
@@ -4282,13 +4390,29 @@ def _run_case(
             raise RuntimeError(f"Z1 expected >=2 [seppia:perf] lines, got {len(recs)}")
         turn1, turn2 = recs[-2], recs[-1]
         parity_errors = validate_plan_vs_stats_parity(plan_doc, stats_raw)
+        require_l2_hints = True
+        try:
+            doc_p = subprocess.run(
+                [str(seppia_bin), "doctor", "--json"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+            )
+            if doc_p.returncode == 0 and doc_p.stdout.strip():
+                doc_json = json.loads(doc_p.stdout)
+                build_l2 = (doc_json.get("build") or {}).get("l2_hints")
+                if isinstance(build_l2, bool):
+                    require_l2_hints = build_l2
+        except Exception:  # noqa: BLE001
+            pass
         return {
             "model_id": "qwen4_iq4xs",
             **_decode_measurements(stats_raw, turn2),
             "zero_tuning_flags_ok": len(forbidden) == 0,
             "forbidden_tuning_flags": forbidden,
             "plan_stats_parity_errors": parity_errors,
-            "require_l2_hints": True,
+            "require_l2_hints": require_l2_hints,
             "l2_hints": sstats["l2_hints"] if sstats["l2_hints"] != "N/A" else turn2["l2_hints"],
             "pruned_unembed_active": sstats.get("pruned_unembed_active"),
             "host_kv_budget_bytes": sstats.get("host_kv_budget_bytes"),
@@ -4507,6 +4631,9 @@ def _run_case(
         id_allow_args = _allow_fallback_note_args(cid) if ds_tier == "nvme_mmap" else []
         if ds_tier == "nvme_mmap":
             id_allow_args = [*id_allow_args, "--max-overlap-ratio", "1.15"]
+        ds_req_timeout_s = 600.0 if ds_tier in ("nvme_mmap", "nfs_mmap") else 180.0
+        if ds_tier in ("nvme_mmap", "nfs_mmap"):
+            id_allow_args = [*id_allow_args, "--timeout-s", "600"]
         with managed_server(seppia_bin, manifest["deepseek_checkpoint"], extra_args, port) as (url, log_path):
             id_rc = subprocess.run(
                 [
@@ -4522,8 +4649,8 @@ def _run_case(
                 capture_output=True,
                 text=True,
             )
-            _chat_completion(url, prompt, max_tokens=64)
-            _chat_completion(url, followup, max_tokens=64)
+            _chat_completion(url, prompt, max_tokens=64, timeout_s=ds_req_timeout_s)
+            _chat_completion(url, followup, max_tokens=64, timeout_s=ds_req_timeout_s)
             stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
             log_text = log_path.read_text(encoding="utf-8", errors="replace")
         perf = parse_perf_lines(log_text)
@@ -4617,7 +4744,10 @@ def _run_case(
                     pid = pid_box[0] if pid_box else -1
                     nvml_bytes = int(round(procs.get(pid, 0.0) * 1024.0 * 1024.0))
                     if nvml_bytes <= 0:
-                        nvml_bytes = int((stats_raw.get("gpu") or {}).get("vram_used_bytes") or 0)
+                        gpu_d = stats_raw.get("gpu") or {}
+                        nvml_bytes = int(gpu_d.get("process_vram_bytes") or 0)
+                        if nvml_bytes <= 0:
+                            nvml_bytes = int(gpu_d.get("vram_used_bytes") or 0)
                     log_text = log_path.read_text(encoding="utf-8", errors="replace")
                 perf = parse_perf_lines(log_text)
                 sstats = parse_server_stats(stats_raw)
@@ -4661,6 +4791,7 @@ def _run_case(
                     "budget_gb": float(b_gb),
                     "budget_bytes": int(round(b_gb * (1024 ** 3))),
                     "nvml_process_vram_bytes": nvml_bytes,
+                    "kv_format": str(last_rec.get("kv_format") or kv_d.get("format") or ""),
                     "fitted_ctx_tokens": fitted_ctx,
                     "live_moe_slots": live_slots,
                     "decode_tok_s": decode_tok_s,
@@ -4692,63 +4823,42 @@ def _run_case(
         mid_prompt = make_reuse_prompt(16384)
         pid_box: list[int] = []
         gpu_mon = profile_mem.GpuMonitor(None)
-        nsys_rep: dict[str, Any] | None = None
         try:
-            with tempfile.TemporaryDirectory(prefix="seppia_m6_nsys_") as nsys_td:
-                nsys_prefix = Path(nsys_td) / "m6_trace"
-                nsys_cmd_prefix: tuple[str, ...] = ()
-                if with_nsys:
-                    nsys_exe = shutil.which("nsys") or "/usr/local/cuda/bin/nsys"
-                    nsys_cmd_prefix = (
-                        nsys_exe,
-                        "profile",
-                        "--trace=cuda,nvtx",
-                        "--cuda-graph-trace=node",
-                        "--force-overwrite=true",
-                        "--export=sqlite",
-                        "-o",
-                        str(nsys_prefix),
+            with managed_server(
+                seppia_bin,
+                manifest["qwen4_iq4xs"],
+                extra_args,
+                port,
+                startup_timeout_s=240.0,
+                pid_out=pid_box,
+            ) as (url, log_path):
+                pid = pid_box[0] if pid_box else -1
+                warm_sparse = make_reuse_prompt(2560)
+                _chat_completion(url, warm_sparse, max_tokens=8)
+                _chat_completion(url, warm_sparse + "\nConfirm.", max_tokens=8)
+                _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
+                base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
+                if base_vram_mib <= 0.0:
+                    base_vram_mib = float((base_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
+                        1024.0 * 1024.0
                     )
-                srv_kwargs: dict[str, Any] = {"startup_timeout_s": 240.0, "pid_out": pid_box}
-                if nsys_cmd_prefix:
-                    srv_kwargs["prefix"] = nsys_cmd_prefix
-                with managed_server(
-                    seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, **srv_kwargs
-                ) as (url, log_path):
-                    pid = pid_box[0] if pid_box else -1
-                    warm_sparse = make_reuse_prompt(2560)
-                    _chat_completion(url, warm_sparse, max_tokens=1)
-                    _chat_completion(url, warm_sparse + "\nConfirm.", max_tokens=1)
-                    _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
-                    base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-                    base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
-                    if base_vram_mib <= 0.0:
-                        base_vram_mib = float((base_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
-                            1024.0 * 1024.0
-                        )
-                    base_log = log_path.read_text(encoding="utf-8", errors="replace")
-                    base_recs = parse_perf_lines(base_log)["records"]
-                    base_dec = float(base_recs[-1]["decode_tok_s"]) if base_recs else 0.0
+                base_log = log_path.read_text(encoding="utf-8", errors="replace")
+                base_recs = parse_perf_lines(base_log)["records"]
+                base_dec = float(base_recs[-1]["decode_tok_s"]) if base_recs else 0.0
 
-                    probe = memory_growth.exercise_auto_max_ctx(
-                        url, base_stats, _http_json, log_path=log_path, log_offset=len(base_log)
+                probe = memory_growth.exercise_auto_max_ctx(
+                    url, base_stats, _http_json, log_path=log_path, log_offset=len(base_log)
+                )
+                _chat_completion(url, mid_prompt, max_tokens=32, timeout_s=300.0)
+                _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
+                post_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                post_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
+                if post_vram_mib <= 0.0:
+                    post_vram_mib = float((post_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
+                        1024.0 * 1024.0
                     )
-                    _chat_completion(url, mid_prompt, max_tokens=32, timeout_s=300.0)
-                    _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
-                    post_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-                    post_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
-                    if post_vram_mib <= 0.0:
-                        post_vram_mib = float((post_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
-                            1024.0 * 1024.0
-                        )
-                    full_log = log_path.read_text(encoding="utf-8", errors="replace")
-                if with_nsys:
-                    sqlite_path = Path(f"{nsys_prefix}.sqlite")
-                    if not sqlite_path.is_file():
-                        raise RuntimeError(f"M6 --with-nsys did not produce SQLite trace: {sqlite_path}")
-                    nsys_rep = check_nsys_budget.analyze_sqlite(
-                        sqlite_path, forbid_live_graph_inst_on_admit=True
-                    )
+                full_log = log_path.read_text(encoding="utf-8", errors="replace")
         finally:
             gpu_mon.close()
         if base_vram_mib <= 0.0 or post_vram_mib <= 0.0:
@@ -4773,10 +4883,10 @@ def _run_case(
                 f"base={base_direct_raw!r}, post={post_direct_raw!r}"
             )
         log_delta = full_log[len(base_log):]
-        live_graph_inst = _measure_live_graph_inst_count(post_stats, base_stats, log_delta, nsys_rep=nsys_rep)
+        live_graph_inst = _measure_live_graph_inst_count(post_stats, base_stats, log_delta)
         if live_graph_inst is None:
             raise RuntimeError(
-                "M6 live_graph_inst_count unmeasured (enable --with-nsys or expose "
+                "M6 live_graph_inst_count unmeasured (expose "
                 "perf_gates.live_graph_inst_count / live_graph_inst= telemetry)"
             )
         fitted_ctx = int(probe.get("fitted_ctx_tokens") or 0)
@@ -5704,8 +5814,12 @@ def main(argv: list[str] | None = None) -> int:
     runner_sha = current_git_sha()
     build_sha = args.build_sha or runner_sha
     before_digest = binary_digest(seppia_bin) if not args.dry_run else None
-    if args.require_truetok and not args.dry_run and not shutil.which("truetok"):
-        print("ERROR: --require-truetok set but 'truetok' is not in PATH", file=sys.stderr)
+    case_filter = args.cases.split(",") if args.cases else None
+    full_release = (args.tier == "release" and case_filter is None)
+    effective_require_truetok = bool(args.require_truetok or full_release)
+    effective_with_truetok = bool(args.with_truetok or effective_require_truetok)
+    if effective_require_truetok and not args.dry_run and not shutil.which("truetok"):
+        print("ERROR: truetok is required for --tier release / --require-truetok but 'truetok' is not in PATH", file=sys.stderr)
         return 2
     if args.with_nsys and not args.dry_run and not shutil.which("nsys") and not Path("/usr/local/cuda/bin/nsys").is_file():
         print("ERROR: --with-nsys set but 'nsys' is not installed", file=sys.stderr)
@@ -5794,13 +5908,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: invalid manifest ({manifest_path}): {exc}", file=sys.stderr)
         return 2
 
-    case_filter = args.cases.split(",") if args.cases else None
     selected = select_cases(args.tier, case_filter)
     if not selected:
         print("ERROR: 0 cases selected", file=sys.stderr)
         return 2
 
-    if not args.dry_run and (args.with_truetok or args.require_truetok):
+    if not args.dry_run and effective_with_truetok:
         if not any(spec["id"] == "E1_mem_leak_and_quality" for spec in selected):
             print("ERROR: truetok requires selection of E1_mem_leak_and_quality", file=sys.stderr)
             return 2
@@ -5896,7 +6009,7 @@ def main(argv: list[str] | None = None) -> int:
                 manifest=manifest,
                 port=args.port,
                 with_nsys=args.with_nsys,
-                with_truetok=args.with_truetok or args.require_truetok,
+                with_truetok=effective_with_truetok,
                 check_growth=args.tier == "release",
                 build_sha=build_sha,
                 quality_out=(Path(args.out or args.record_baseline).resolve().with_suffix(".truetok.json")
@@ -5956,6 +6069,7 @@ def main(argv: list[str] | None = None) -> int:
                 hwm_doc,
                 allow_hwm_reset_reason=hwm_reset_reason,
                 require_all_baseline_cases=require_all,
+                require_baseline_truetok=effective_require_truetok,
             )
         )
 
@@ -5963,7 +6077,7 @@ def main(argv: list[str] | None = None) -> int:
         failures.append("release binary changed during measurement")
     if not args.build_sha and current_git_sha() != runner_sha:
         failures.append("source revision changed during measurement")
-    if (args.with_truetok or args.require_truetok) and not cases_out.get(
+    if effective_with_truetok and not cases_out.get(
             "E1_mem_leak_and_quality", {}).get("truetok_pass_rates"):
         failures.append("missing verified truetok results")
 

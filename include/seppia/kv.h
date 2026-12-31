@@ -58,8 +58,10 @@ inline constexpr int k_max_full_visits = 256;
 inline constexpr int k_seal_sink_tokens = 128;
 inline constexpr int k_seal_ring_tokens = 256;
 inline constexpr int k_seal_eff_tail_tokens = 240;
-inline constexpr int k_seal_distance_tokens = 208;
+inline constexpr int k_seal_distance_tokens = 192;
 inline constexpr int k_seal_block_tokens = 16;
+inline constexpr int k_seal_max_exact_verify_rows = k_seal_eff_tail_tokens - k_seal_distance_tokens;
+inline constexpr int k_seal_max_commit_rows = k_seal_distance_tokens - k_seal_block_tokens + 1;
 
 struct Spec {
     Format format = Format::int8;
@@ -214,6 +216,35 @@ constexpr int seal_pack_block_end(int tokens) noexcept {
     return seal_hi > k_seal_sink_tokens ? (seal_hi / k_seal_block_tokens) : k_sink_blocks;
 }
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr int seal_decode_boundary(int pos0, int row_pos) noexcept {
+    const int want = seal_boundary(row_pos);
+    const int packed = seal_pack_block_end(pos0) * k_seal_block_tokens;
+    return want < packed ? want : packed;
+}
+
+static_assert([]() constexpr noexcept {
+    constexpr int k_dts[] = {0, 1, 15, 16, 32, k_seal_max_exact_verify_rows,
+                             k_seal_max_exact_verify_rows + 1, 64, 127, 128};
+    constexpr int k_accs[] = {1, 15, 16, 48, 64, 128, k_seal_max_commit_rows};
+    for (int pos0 = 0; pos0 <= 512; ++pos0) {
+        const int packed_end = seal_pack_block_end(pos0) * k_seal_block_tokens;
+        const int max_safe = pos0 < k_seal_sink_tokens ? k_seal_sink_tokens : pos0;
+        if (packed_end > max_safe) return false;
+        for (int dt : k_dts) {
+            const int b = seal_decode_boundary(pos0, pos0 + dt);
+            if (dt <= k_seal_max_exact_verify_rows && b != seal_boundary(pos0 + dt)) return false;
+            if (b > packed_end || pos0 - b > k_seal_eff_tail_tokens) return false;
+        }
+        for (int acc : k_accs) {
+            if (seal_pack_block_end(pos0 + acc) * k_seal_block_tokens > max_safe) return false;
+        }
+    }
+    return true;
+}());
+
 constexpr std::size_t seal_sink_visit_bytes(const ModelConfig& cfg) noexcept {
     return static_cast<std::size_t>(cfg.kv_heads) * k_seal_sink_tokens *
            static_cast<std::size_t>(cfg.head_dim) * sizeof(uint16_t);
@@ -294,6 +325,40 @@ constexpr std::string_view name_of(Format fmt) noexcept { return lookup_name(k_f
 constexpr std::optional<Format> parse(std::string_view s) noexcept {
     if (s == "q8_0") return Format::int8;
     return lookup_value(k_format_names, s);
+}
+
+inline constexpr std::string_view k_supported_format_list =
+    "bf16, fp8, int8, seal4, seal42, seal3, seal2";
+
+constexpr bool is_supported_format(Format fmt) noexcept {
+    switch (fmt) {
+        case Format::bf16:
+        case Format::fp8:
+        case Format::int8:
+        case Format::seal4:
+        case Format::seal42:
+        case Format::seal3:
+        case Format::seal2:
+            return true;
+        case Format::k8v4:
+        case Format::int4:
+        case Format::fp4:
+        case Format::tq4:
+        case Format::tq3:
+            return false;
+    }
+    return false;
+}
+
+constexpr std::optional<Format> match_format(Format requested) noexcept {
+    return is_supported_format(requested) ? std::optional<Format>(requested) : std::nullopt;
+}
+
+inline Format require_format(Format requested, std::string_view tag) {
+    if (is_supported_format(requested)) return requested;
+    throw std::invalid_argument(std::string(tag) + ": unsupported KV format '" +
+                                std::string(name_of(requested)) + "' (supported: " +
+                                std::string(k_supported_format_list) + ")");
 }
 
 constexpr int checkpoint_tail_pages(Format fmt, bool has_checkpoints, int page_tokens) noexcept {

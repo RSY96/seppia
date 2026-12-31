@@ -49,10 +49,10 @@ constexpr std::size_t k_probe_h2d_bytes = std::size_t{16} << 20;
 constexpr double k_default_pcie_gbps = 12.0;
 constexpr float k_miss_ema_alpha = 0.2f;
 
-std::size_t cache_bytes(const MoeCacheView& view, std::span<const int> counts) {
+std::size_t cache_bytes(const CacheView& view, std::span<const int> counts) {
     std::size_t bytes = 0;
     for (const auto& plane : view.planes) {
-        bytes = checked::add(bytes, moe_plane_target_bytes(plane, counts[plane.layer_index]));
+        bytes = checked::add(bytes, plane_target_bytes(plane, counts[plane.layer_index]));
     }
     return bytes;
 }
@@ -145,14 +145,14 @@ double probe_host_buffer_dram_gbps(const void* ptr, std::size_t bytes, int worke
         std::vector<std::jthread> threads;
         threads.reserve(static_cast<std::size_t>(n_workers));
         for (int w = 0; w < n_workers; ++w) {
-            threads.emplace_back([&, w](std::stop_token st) noexcept {
+            threads.emplace_back([&, w](std::stop_token stop_token) noexcept {
                 const std::size_t beg =
                     (n_u64 * static_cast<std::size_t>(w)) / static_cast<std::size_t>(n_workers);
                 const std::size_t end =
                     (n_u64 * static_cast<std::size_t>(w + 1)) / static_cast<std::size_t>(n_workers);
                 ready.fetch_add(1, std::memory_order_release);
-                while (!go.load(std::memory_order_acquire) && !st.stop_requested()) os::cpu_relax();
-                if (st.stop_requested()) return;
+                while (!go.load(std::memory_order_acquire) && !stop_token.stop_requested()) os::cpu_relax();
+                if (stop_token.stop_requested()) return;
                 uint64_t acc = 0;
                 for (std::size_t i = beg; i < end; i += 8) acc += u64[i];
                 sink.fetch_add(acc, std::memory_order_relaxed);
@@ -250,20 +250,21 @@ void read_file_parallel(const os::MappedFile& file, std::size_t file_off, std::b
 
 }  // namespace
 
-struct SpillMoe::Impl final : weights::PrefillWaveSource {
+struct Spill::Impl final : weights::PrefillWaveSource {
     weights::Expert prepare_wave(int wave_idx, Stream stream) override {
         SEPPIA_CHECK(prefill.active && prefill.active_layer >= 0,
-                     "SpillMoe::prepare_wave: prefill not active");
+                     "Spill::prepare_wave: prefill not active");
         return prepare_prefill_wave(prefill.active_layer, wave_idx, stream);
     }
     void finish_wave(int wave_idx, Stream stream) override {
         SEPPIA_CHECK(prefill.active && prefill.active_layer >= 0,
-                     "SpillMoe::finish_wave: prefill not active");
+                     "Spill::finish_wave: prefill not active");
         finish_prefill_wave(prefill.active_layer, wave_idx, stream);
     }
 
     struct LayerRuntime {
         SpillLayerSpec desc{};
+        int cap_slots = 0;
         int max_slots = 0;
         int floor_slots = 0;
         int live_slots = 0;
@@ -328,14 +329,13 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
             bank_wave.fill(-1);
             bank_used.fill(false);
             bank_done_recorded.fill(false);
-            io_stage_ring.reset();
             active_layer = -1;
             active = false;
             stream = nullptr;
         }
     };
 
-    SpillMoeConfig cfg{};
+    SpillConfig cfg{};
     gpu::Facts facts{};
     cuda::VmmReservoir* reservoir = nullptr;
     std::vector<LayerRuntime> layers;
@@ -363,6 +363,8 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
     cuda::PinnedRing<std::byte> promo_ring;
     std::size_t promo_layer_cursor = 0;
     cuda::PinnedHost h_log_all;
+    std::vector<int32_t> settle_rows_scratch;
+    std::vector<int32_t> settle_ids_scratch;
     bool log_in_flight = false;
 
     struct RingFn {
@@ -417,9 +419,9 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
         const int layer = static_cast<int>((meta >> 8) & 0xFFu);
         const int rows = static_cast<int>(meta >> 16);
         SEPPIA_CHECK(layer >= 0 && static_cast<std::size_t>(layer) < layers.size(),
-                     "SpillMoe::server_loop: layer index out of range");
+                     "Spill::server_loop: layer index out of range");
         SEPPIA_CHECK(rows > 0 && rows <= cfg.max_decode_rows,
-                     "SpillMoe::server_loop: row count out of range");
+                     "Spill::server_loop: row count out of range");
         const LayerRuntime& lr = layers[static_cast<std::size_t>(layer)];
         const std::size_t pairs =
             static_cast<std::size_t>(rows) * static_cast<std::size_t>(lr.desc.shape.top_k);
@@ -752,7 +754,7 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
             const std::size_t stride = lr.desc.plane_strides[p];
             if (stride == 0u) continue;
             SEPPIA_CHECK(slice.size() * stride <= prefill.plane_bufs[bank][p].bytes(),
-                         "SpillMoe::prefetch_prefill_bank: stage bank overflow");
+                         "Spill::prefetch_prefill_bank: stage bank overflow");
             dst_bases[p] = static_cast<std::byte*>(prefill.plane_bufs[bank][p].data());
         }
         std::vector<ContiguousRun> runs;
@@ -895,7 +897,7 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
         return total;
     }
 
-    void end_prefill(SpillMoe* owner = nullptr) noexcept {
+    void end_prefill(Spill* owner = nullptr) noexcept {
         if (!prefill.active) return;
         if (!owner) {
             cuda::NothrowDeviceScope dev_guard(cfg.device_id);
@@ -1081,6 +1083,27 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
         prefill.reset_tracking(layers.size());
     }
 
+    void try_init_prefill_io_stage_ring(bool note_on_failure) {
+        if (prefill.io_stage_ring) return;
+        const bool has_file_backed = std::ranges::any_of(cfg.layers, [](const SpillLayerSpec& d) {
+            if (d.is_drafter_layer || !d.is_host_unpinned) return false;
+            for (std::size_t p = 0; p < k_spill_planes; ++p) {
+                if (d.plane_strides[p] > 0u && d.plane_files[p] != nullptr) return true;
+            }
+            return false;
+        });
+        if (!has_file_backed) return;
+        for (const std::size_t stage_bytes : {k_prefill_io_stage_bytes, std::size_t{2} << 20}) {
+            prefill.io_stage_ring = cuda::PinnedRing<std::byte>::create(
+                2, stage_bytes, cfg.device_id, cuda::PinMode::allow_empty, 0, nullptr);
+            if (prefill.io_stage_ring) return;
+        }
+        if (note_on_failure) {
+            perf::state().note("spill_prefill_io_stage_unpinned",
+                               "host pin budget insufficient for prefill file staging; using mmap");
+        }
+    }
+
     void teardown() noexcept {
         cuda::NothrowDeviceScope dev_guard(cfg.device_id);
         end_prefill();
@@ -1102,19 +1125,19 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
     }
 };
 
-SpillMoe::PrefillScope::~PrefillScope() noexcept {
+Spill::PrefillScope::~PrefillScope() noexcept {
     if (owner_ != nullptr && owner_->impl_ != nullptr && is_staged_) {
         owner_->impl_->end_prefill(owner_);
     }
 }
 
-SpillMoe::PrefillScope::PrefillScope(PrefillScope&& other) noexcept
+Spill::PrefillScope::PrefillScope(PrefillScope&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
       stream_(std::exchange(other.stream_, nullptr)),
       is_staged_(std::exchange(other.is_staged_, false)),
       span_plan_(std::exchange(other.span_plan_, PrefillSpanPlan{})) {}
 
-SpillMoe::PrefillScope& SpillMoe::PrefillScope::operator=(PrefillScope&& other) noexcept {
+Spill::PrefillScope& Spill::PrefillScope::operator=(PrefillScope&& other) noexcept {
     if (this != &other) {
         if (owner_ != nullptr && owner_->impl_ != nullptr && is_staged_) {
             owner_->impl_->end_prefill(owner_);
@@ -1127,35 +1150,35 @@ SpillMoe::PrefillScope& SpillMoe::PrefillScope::operator=(PrefillScope&& other) 
     return *this;
 }
 
-weights::PrefillMissStage SpillMoe::PrefillScope::stage_layer(int layer_index,
+weights::PrefillMissStage Spill::PrefillScope::stage_layer(int layer_index,
                                                               Stream compute_stream) {
     SEPPIA_CHECK(is_staged_ && owner_ != nullptr && owner_->impl_ != nullptr,
-                 "SpillMoe::PrefillScope::stage_layer: scope is not staged");
+                 "Spill::PrefillScope::stage_layer: scope is not staged");
     auto& impl = *owner_->impl_;
     SEPPIA_CHECK(layer_index >= 0 && static_cast<std::size_t>(layer_index) < impl.layers.size(),
-                 "SpillMoe::PrefillScope::stage_layer: layer_index out of range");
+                 "Spill::PrefillScope::stage_layer: layer_index out of range");
     impl.prefill.active_layer = layer_index;
 
     const auto& lr = impl.layers[static_cast<std::size_t>(layer_index)];
     const int waves = impl.layer_wave_count(layer_index);
-    weights::PrefillMissStage st{};
+    weights::PrefillMissStage stage{};
     if (waves == 1) {
-        st.staged_experts = impl.prepare_prefill_wave(layer_index, 0, compute_stream);
+        stage.staged_experts = impl.prepare_prefill_wave(layer_index, 0, compute_stream);
     } else {
         const int bank =
             (impl.prefill.bank_layer[1] == layer_index && impl.prefill.bank_wave[1] == 0) ? 1 : 0;
-        st.staged_experts = impl.build_staged_expert_view(lr, bank);
+        stage.staged_experts = impl.build_staged_expert_view(lr, bank);
     }
-    st.slot_table_dev = static_cast<const int32_t*>(impl.d_tab_all.data()) + lr.tab_offset;
-    st.miss_slot_map_dev =
+    stage.slot_table_dev = static_cast<const int32_t*>(impl.d_tab_all.data()) + lr.tab_offset;
+    stage.miss_slot_map_dev =
         static_cast<const int32_t*>(impl.prefill.miss_map_all_dev.data()) + lr.tab_offset;
-    st.wave_slots = k_spill_prefill_stage_wave_slots;
-    st.wave_count = waves;
-    st.waves = owner_->impl_.get();
-    return st;
+    stage.wave_slots = k_spill_prefill_stage_wave_slots;
+    stage.wave_count = waves;
+    stage.waves = owner_->impl_.get();
+    return stage;
 }
 
-void SpillMoe::PrefillScope::prefetch_pass_start(Stream compute_stream) {
+void Spill::PrefillScope::prefetch_pass_start(Stream compute_stream) {
     if (!is_staged_ || owner_ == nullptr || owner_->impl_ == nullptr) return;
     auto& impl = *owner_->impl_;
     if (impl.layers.empty()) return;
@@ -1169,7 +1192,7 @@ void SpillMoe::PrefillScope::prefetch_pass_start(Stream compute_stream) {
     if (second_layer >= 0) impl.schedule_prefetch_into(1, second_layer, second_wave, compute_stream);
 }
 
-void SpillMoe::PrefillScope::record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
+void Spill::PrefillScope::record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
                                           Stream compute_stream) {
     if (!is_staged_ || owner_ == nullptr || owner_->impl_ == nullptr || ids_dev == nullptr ||
         tokens <= 0) {
@@ -1211,13 +1234,13 @@ void SpillMoe::PrefillScope::record_pe128(int layer_index, int tokens, const int
         std::min(k_pe128_tail_tokens, impl.prefill.pe128_tokens[li] + take);
 }
 
-SpillMoe::SpillMoe() noexcept = default;
+Spill::Spill() noexcept = default;
 
-SpillMoe::~SpillMoe() noexcept {
+Spill::~Spill() noexcept {
     if (impl_ != nullptr) impl_->teardown();
 }
 
-void SpillMoe::sync_summary() noexcept {
+void Spill::sync_summary() noexcept {
     if (impl_ == nullptr) return;
     const auto& impl = *impl_;
     if (layers_info_.size() != impl.layers.size()) layers_info_.resize(impl.layers.size());
@@ -1236,14 +1259,14 @@ void SpillMoe::sync_summary() noexcept {
     is_fallback_vmm_ = impl.is_fallback_vmm;
 }
 
-std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu::Facts& facts,
+std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& facts,
                                            Stream setup_stream, cuda::VmmReservoir* reservoir) {
     SEPPIA_CHECK(!cfg.layers.empty() && cfg.layers.size() <= 255u,
-                 "SpillMoe::create: layer count must be in [1, 255]");
+                 "Spill::create: layer count must be in [1, 255]");
     SEPPIA_CHECK(cfg.max_decode_rows > 0 && cfg.max_decode_rows <= k_spill_max_decode_rows,
-                 "SpillMoe::create: max_decode_rows must be in [1, 32]");
+                 "Spill::create: max_decode_rows must be in [1, 32]");
 
-    auto out = std::unique_ptr<SpillMoe>(new SpillMoe());
+    auto out = std::unique_ptr<Spill>(new Spill());
     out->impl_ = std::make_unique<Impl>();
     Impl& impl = *out->impl_;
     impl.cfg = cfg;
@@ -1267,15 +1290,15 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     for (const SpillLayerSpec& d : impl.cfg.layers) {
         SEPPIA_CHECK(d.shape.experts > 0 && d.shape.top_k > 0 && d.shape.hidden > 0 &&
                          d.shape.inter > 0,
-                     "SpillMoe::create: invalid MoE shape");
+                     "Spill::create: invalid MoE shape");
         SEPPIA_CHECK(d.vram_slots > 0 && d.vram_slots < d.shape.experts,
-                     "SpillMoe::create: vram_slots must be in (0, experts)");
+                     "Spill::create: vram_slots must be in (0, experts)");
         const int minimum = std::min(d.vram_slots, d.shape.top_k);
         SEPPIA_CHECK(!d.initial_slots ||
                          (d.initial_slots >= minimum && d.initial_slots <= d.vram_slots),
-                     "SpillMoe::create: invalid protected slot count");
+                     "Spill::create: invalid protected slot count");
         SEPPIA_CHECK(std::isfinite(d.slot_weight) && d.slot_weight > 0.0f,
-                     "SpillMoe::create: slot_weight must be positive finite");
+                     "Spill::create: slot_weight must be positive finite");
         validate_expert_planes(d.host_experts, d.shape, d.plane_strides, true);
         impl.max_hidden = std::max(impl.max_hidden, d.shape.hidden);
         impl.max_inter = std::max(impl.max_inter, d.shape.inter);
@@ -1350,22 +1373,26 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         }
         if (!impl.promo_ring) {
             perf::state().note("spill_promo_stage_unpinned",
-                               "SpillMoe: pinned DMA staging ring unavailable; using pageable copy");
+                               "Spill: pinned DMA staging ring unavailable; using pageable copy");
         }
     }
+
+    impl.try_init_prefill_io_stage_ring(false);
 
     impl.layers.resize(impl.cfg.layers.size());
     for (std::size_t i = 0; i < impl.cfg.layers.size(); ++i) {
         const SpillLayerSpec& d = impl.cfg.layers[i];
         const int minimum = std::min(d.vram_slots, d.shape.top_k);
+        const int vmm_probe_slots = std::max(d.vram_slots, d.shape.experts - 1);
         const bool any_vmm_plane =
             use_vmm && std::ranges::any_of(d.plane_strides, [&](std::size_t stride) {
-                return stride > 0u && checked::mul(d.vram_slots, stride) >= vmm_gran;
+                return stride > 0u && checked::mul(vmm_probe_slots, stride) >= vmm_gran;
             });
 
         Impl::LayerRuntime& lr = impl.layers[i];
         lr.desc = d;
         const bool elastic_layer = use_vmm && any_vmm_plane;
+        lr.cap_slots = spill_vmm_cap_slots(d.vram_slots, d.shape.experts, elastic_layer);
         lr.floor_slots = elastic_layer ? (d.initial_slots ? d.initial_slots : minimum) : d.vram_slots;
         lr.max_slots = lr.live_slots =
             (elastic_layer && d.initial_slots) ? d.initial_slots : d.vram_slots;
@@ -1373,7 +1400,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         lr.log_offset = impl.total_log_elems;
         lr.done_ev = cuda::Event::create();
         lr.promo_ev = cuda::Event::create();
-        lr.lru.reset(d.shape.experts, d.vram_slots, cfg.policy);
+        lr.lru.reset(d.shape.experts, lr.cap_slots, cfg.policy);
         lr.lru.seed_initial(lr.live_slots);
 
         impl.total_tab_elems += static_cast<std::size_t>(d.shape.experts);
@@ -1392,7 +1419,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
             const std::size_t stride = d.plane_strides[p];
             if (stride == 0u) continue;
-            const std::size_t cap_bytes = checked::mul(d.vram_slots, stride);
+            const std::size_t cap_bytes = checked::mul(lr.cap_slots, stride);
             const std::size_t live_bytes = checked::mul(lr.live_slots, stride);
             if (use_vmm && cap_bytes >= vmm_gran) {
                 lr.plane_is_vmm[p] = true;
@@ -1432,12 +1459,12 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     auto pin = cuda::try_pin(log_bytes);
     if (!pin.has_value()) {
         throw mem::Exhausted({mem::ResourceKind::pin},
-                             "SpillMoe::create: host pin budget exhausted for d_log");
+                             "Spill::create: host pin budget exhausted for d_log");
     }
     impl.h_log_all = std::move(*pin);
 
-    impl.doorbell = std::make_unique<SpillMoe::Impl::BellServer>(
-        cfg.device_id, SpillMoe::Impl::RingFn{&impl});
+    impl.doorbell = std::make_unique<Spill::Impl::BellServer>(
+        cfg.device_id, Spill::Impl::RingFn{&impl});
 
     const std::size_t ids_bytes =
         static_cast<std::size_t>(cfg.max_decode_rows) * impl.max_top_k * sizeof(int32_t);
@@ -1453,7 +1480,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     if (!ids_opt.has_value() || !x_opt.has_value() || !out_opt.has_value()) {
         throw mem::Exhausted(
             {mem::ResourceKind::pin},
-            "SpillMoe::create: host map budget exhausted for mapped activation/output buffers");
+            "Spill::create: host map budget exhausted for mapped activation/output buffers");
     }
     impl.ids_mapped = std::move(*ids_opt);
     impl.x_mapped = std::move(*x_opt);
@@ -1507,7 +1534,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     return out;
 }
 
-weights::Expert SpillMoe::layer_gpu_view(int layer_index) const noexcept {
+weights::Expert Spill::layer_gpu_view(int layer_index) const noexcept {
     if (impl_ == nullptr || layer_index < 0 ||
         static_cast<std::size_t>(layer_index) >= impl_->layers.size()) {
         return {};
@@ -1522,8 +1549,8 @@ weights::Expert SpillMoe::layer_gpu_view(int layer_index) const noexcept {
     return view;
 }
 
-void SpillMoe::start_window(Stream compute_stream) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::start_window: null instance");
+void Spill::start_window(Stream compute_stream) {
+    SEPPIA_CHECK(impl_ != nullptr, "Spill::start_window: null instance");
     Impl& impl = *impl_;
     impl.check_server_error();
     cuda::DeviceScope dev_guard(impl.cfg.device_id);
@@ -1549,13 +1576,13 @@ void SpillMoe::start_window(Stream compute_stream) {
     impl.active_window = impl.doorbell->open_window();
 }
 
-void SpillMoe::record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
+void Spill::record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
                                  int32_t* remapped_ids_dev, const uint16_t* x_bf16_dev,
                                  Stream moe_stream, bool enable_pdl, bool record_log) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::record_layer_ring: null instance");
+    SEPPIA_CHECK(impl_ != nullptr, "Spill::record_layer_ring: null instance");
     Impl& impl = *impl_;
     SEPPIA_CHECK(layer_index >= 0 && static_cast<std::size_t>(layer_index) < impl.layers.size(),
-                 "SpillMoe::record_layer_ring: layer_index out of range");
+                 "Spill::record_layer_ring: layer_index out of range");
     const Impl::LayerRuntime& lr = impl.layers[static_cast<std::size_t>(layer_index)];
 
     kernels::moe::SpillRingArgs args{};
@@ -1577,14 +1604,14 @@ void SpillMoe::record_layer_ring(int layer_index, int rows, const int32_t* ids_d
     kernels::moe::launch_spill_ring(args, moe_stream, enable_pdl);
 }
 
-void SpillMoe::record_layer_merge(int layer_index, int rows, const int32_t* ids_dev,
+void Spill::record_layer_merge(int layer_index, int rows, const int32_t* ids_dev,
                                   const float* wts_dev, float* out_f32_dev, bool is_per_slot_output,
                                   const void* next_dense_weight, std::size_t next_dense_bytes,
                                   Stream moe_stream, bool enable_pdl, bool record_done_event) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::record_layer_merge: null instance");
+    SEPPIA_CHECK(impl_ != nullptr, "Spill::record_layer_merge: null instance");
     Impl& impl = *impl_;
     SEPPIA_CHECK(layer_index >= 0 && static_cast<std::size_t>(layer_index) < impl.layers.size(),
-                 "SpillMoe::record_layer_merge: layer_index out of range");
+                 "Spill::record_layer_merge: layer_index out of range");
     Impl::LayerRuntime& lr = impl.layers[static_cast<std::size_t>(layer_index)];
 
     const std::size_t l2_cap = impl.facts.l2_bytes / 2u;
@@ -1617,8 +1644,8 @@ void SpillMoe::record_layer_merge(int layer_index, int rows, const int32_t* ids_
     }
 }
 
-void SpillMoe::after_graph_launch(Stream compute_stream) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::after_graph_launch: null instance");
+void Spill::after_graph_launch(Stream compute_stream) {
+    SEPPIA_CHECK(impl_ != nullptr, "Spill::after_graph_launch: null instance");
     Impl& impl = *impl_;
     cuda::DeviceScope dev_guard(impl.cfg.device_id);
 
@@ -1665,25 +1692,57 @@ void SpillMoe::after_graph_launch(Stream compute_stream) {
     }
 }
 
-void SpillMoe::settle_accepted(int accepted_rows) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::settle_accepted: null instance");
+void Spill::settle_accepted(int accepted_rows) {
+    SEPPIA_CHECK(impl_ != nullptr, "Spill::settle_accepted: null instance");
+    const int rows = std::clamp(accepted_rows, 0, impl_->cfg.max_decode_rows);
+    impl_->settle_rows_scratch.resize(static_cast<std::size_t>(rows));
+    for (int r = 0; r < rows; ++r) impl_->settle_rows_scratch[static_cast<std::size_t>(r)] = r;
+    settle_accepted(std::span<const int32_t>(impl_->settle_rows_scratch));
+}
+
+void Spill::settle_accepted(std::span<const int32_t> accepted_row_indices) {
+    SEPPIA_CHECK(impl_ != nullptr, "Spill::settle_accepted: null instance");
     Impl& impl = *impl_;
     cuda::DeviceScope dev_guard(impl.cfg.device_id);
 
     impl.quiesce_decode_window(nullptr);
     impl.check_server_error();
 
-    const int rows = std::clamp(accepted_rows, 0, impl.cfg.max_decode_rows);
+    const int max_rows = impl.cfg.max_decode_rows;
+    auto& valid_rows = impl.settle_rows_scratch;
+    if (accepted_row_indices.data() != valid_rows.data()) {
+        valid_rows.clear();
+        for (int32_t r : accepted_row_indices) {
+            if (r >= 0 && r < max_rows) valid_rows.push_back(r);
+        }
+    }
+    const bool has_row0 =
+        std::find(valid_rows.begin(), valid_rows.end(), int32_t{0}) != valid_rows.end();
     const auto* h_log = reinterpret_cast<const int32_t*>(impl.h_log_all.data());
     uint64_t win_hits = 0;
     uint64_t win_misses = 0;
+    auto& gathered_ids = impl.settle_ids_scratch;
 
     for (std::size_t i = 0; i < impl.layers.size(); ++i) {
         Impl::LayerRuntime& lr = impl.layers[i];
-        const int eff_rows = lr.desc.is_drafter_layer ? std::min(rows, 1) : rows;
-        const std::size_t pairs =
-            static_cast<std::size_t>(eff_rows) * static_cast<std::size_t>(lr.desc.shape.top_k);
-        const std::span<const int32_t> ids(h_log + lr.log_offset, pairs);
+        const int top_k = lr.desc.shape.top_k;
+        int eff_rows = 0;
+        gathered_ids.clear();
+        if (lr.desc.is_drafter_layer) {
+            if (has_row0) {
+                eff_rows = 1;
+                const int32_t* row_ptr = h_log + lr.log_offset;
+                gathered_ids.insert(gathered_ids.end(), row_ptr, row_ptr + top_k);
+            }
+        } else {
+            eff_rows = static_cast<int>(valid_rows.size());
+            for (int32_t r : valid_rows) {
+                const int32_t* row_ptr = h_log + lr.log_offset +
+                                         static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k);
+                gathered_ids.insert(gathered_ids.end(), row_ptr, row_ptr + top_k);
+            }
+        }
+        const std::span<const int32_t> ids(gathered_ids);
         if (!lr.desc.is_drafter_layer) {
             const std::span<const int32_t> tab = lr.lru.expert_to_slot();
             for (int32_t e : ids) {
@@ -1695,7 +1754,7 @@ void SpillMoe::settle_accepted(int accepted_rows) {
         std::vector<PromoClaim>* const claims_dst =
             (eff_rows > 0 && !lr.promo_in_flight && lr.queued_claims.empty()) ? &lr.queued_claims
                                                                               : nullptr;
-        lr.lru.settle_accepted(eff_rows, lr.desc.shape.top_k, ids, static_cast<int>(i), claims_dst);
+        lr.lru.settle_accepted(eff_rows, top_k, ids, static_cast<int>(i), claims_dst);
     }
 
     if (win_hits + win_misses > 0) {
@@ -1711,10 +1770,10 @@ void SpillMoe::settle_accepted(int accepted_rows) {
     }
 }
 
-SpillMoe::PrefillScope SpillMoe::start_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
+Spill::PrefillScope Spill::start_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
                                                Stream compute_stream, int chunk_tokens,
                                                std::size_t per_token_state_bytes) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::start_prefill: null instance");
+    SEPPIA_CHECK(impl_ != nullptr, "Spill::start_prefill: null instance");
     Impl& impl = *impl_;
     impl.check_server_error();
     if (!should_stage_spill_prefill(prompt_tokens, impl.crossover_tokens) || impl.prefill.active) {
@@ -1793,7 +1852,7 @@ SpillMoe::PrefillScope SpillMoe::start_prefill(int prompt_tokens, std::size_t ne
         .layer_count = impl.layers.size(),
     });
     struct LoanRollback {
-        SpillMoe* self = nullptr;
+        Spill* self = nullptr;
         Stream stream = nullptr;
         ~LoanRollback() noexcept {
             if (self == nullptr || self->impl_ == nullptr ||
@@ -1831,22 +1890,7 @@ SpillMoe::PrefillScope SpillMoe::start_prefill(int prompt_tokens, std::size_t ne
     impl.prefill.bank_wave.fill(-1);
     impl.prefill.bank_used.fill(false);
     impl.prefill.bank_done_recorded.fill(false);
-    impl.prefill.io_stage_ring.reset();
-    const bool has_file_backed = std::ranges::any_of(impl.layers, [](const Impl::LayerRuntime& lr) {
-        if (lr.desc.is_drafter_layer || !lr.desc.is_host_unpinned) return false;
-        for (std::size_t p = 0; p < k_spill_planes; ++p) {
-            if (lr.desc.plane_strides[p] > 0u && lr.desc.plane_files[p] != nullptr) return true;
-        }
-        return false;
-    });
-    if (has_file_backed) {
-        impl.prefill.io_stage_ring = cuda::PinnedRing<std::byte>::create(
-            2, k_prefill_io_stage_bytes, impl.cfg.device_id, cuda::PinMode::allow_empty);
-        if (!impl.prefill.io_stage_ring) {
-            perf::state().note("spill_prefill_io_stage_unpinned",
-                               "host pin budget insufficient for prefill file staging; using mmap");
-        }
-    }
+    impl.try_init_prefill_io_stage_ring(true);
     impl.prefill.active_layer = -1;
     impl.prefill.pe128_tokens.assign(impl.layers.size(), 0);
     impl.prefill.pe128_cursor.assign(impl.layers.size(), 0);
@@ -1874,15 +1918,15 @@ SpillMoe::PrefillScope SpillMoe::start_prefill(int prompt_tokens, std::size_t ne
     return scope;
 }
 
-void SpillMoe::abort() noexcept {
+void Spill::abort() noexcept {
     if (impl_ == nullptr) return;
     impl_->active_window.abort();
     impl_->window_stream = nullptr;
     if (impl_->doorbell) impl_->doorbell->abort();
 }
 
-void SpillMoe::recover(Stream compute_stream) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::recover: null instance");
+void Spill::recover(Stream compute_stream) {
+    SEPPIA_CHECK(impl_ != nullptr, "Spill::recover: null instance");
     Impl& impl = *impl_;
     impl.active_window.abort();
     impl.window_stream = nullptr;
@@ -1912,8 +1956,8 @@ void SpillMoe::recover(Stream compute_stream) {
     sync_summary();
 }
 
-MoeCacheView SpillMoe::cache_view(bool startup) {
-    MoeCacheView view;
+CacheView Spill::cache_view(bool startup) {
+    CacheView view;
     const auto& layers = impl_->layers;
     float largest = 0;
     for (const auto& lr : layers) largest = std::max(largest, lr.desc.slot_weight);
@@ -1921,9 +1965,10 @@ MoeCacheView SpillMoe::cache_view(bool startup) {
     for (std::size_t i = 0; i < layers.size(); ++i) {
         auto& lr = impl_->layers[i];
         const auto& d = lr.desc;
-        const int slots = startup ? d.vram_slots : lr.max_slots;
+        const int slots = startup ? lr.cap_slots : lr.max_slots;
+        const int floor = startup ? std::max(lr.floor_slots, lr.live_slots) : lr.floor_slots;
         const auto weight = static_cast<uint32_t>(std::ldexp(d.slot_weight, shift));
-        view.layers.push_back({d.layer, lr.floor_slots, slots, weight});
+        view.layers.push_back({d.layer, floor, slots, weight});
         view.live.push_back(lr.live_slots);
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
             if (!lr.plane_is_vmm[p] || d.plane_strides[p] == 0u) continue;
@@ -1943,7 +1988,7 @@ MoeCacheView SpillMoe::cache_view(bool startup) {
     return view;
 }
 
-void SpillMoe::fence_lending(Stream stream) {
+void Spill::fence_lending(Stream stream) {
     impl_->check_server_error();
     cuda::DeviceScope dev_guard(impl_->cfg.device_id);
     impl_->quiesce_decode_window(stream);
@@ -1951,7 +1996,7 @@ void SpillMoe::fence_lending(Stream stream) {
     cuda::sync_setup(impl_->copy_stream.get());
 }
 
-void SpillMoe::commit_slots(std::span<const int> counts, Stream stream) {
+void Spill::commit_slots(std::span<const int> counts, Stream stream) {
     auto& impl = *impl_;
     bool any_live_changed = false;
     for (std::size_t i = 0; i < counts.size(); ++i) {
@@ -1989,7 +2034,7 @@ void SpillMoe::commit_slots(std::span<const int> counts, Stream stream) {
     if (any_live_changed && impl.prefill.active) impl.rebuild_active_prefill_staging(stream);
 }
 
-void SpillMoe::fill(Stream stream) {
+void Spill::fill(Stream stream) {
     if (is_fallback_vmm()) return;
     auto& impl = *impl_;
     cuda::DeviceScope guard(impl.cfg.device_id);
@@ -2010,7 +2055,7 @@ void SpillMoe::fill(Stream stream) {
     const auto grow_to = [&](std::span<const int> target_counts) {
         for (std::size_t i = 0; i < view.planes.size(); ++i) {
             const auto& plane = view.planes[i];
-            const auto target = moe_plane_target_bytes(plane, target_counts[plane.layer_index]);
+            const auto target = plane_target_bytes(plane, target_counts[plane.layer_index]);
             if (target > view.heaps[i]->mapped_bytes()) {
                 view.heaps[i]->grow(target, plane.granularity_bytes);
             }
@@ -2022,7 +2067,7 @@ void SpillMoe::fill(Stream stream) {
             auto& heap = *view.heaps[i];
             const auto target = std::max(
                 view.planes[i].mapped_bytes,
-                moe_plane_target_bytes(view.planes[i], target_counts[view.planes[i].layer_index]));
+                plane_target_bytes(view.planes[i], target_counts[view.planes[i].layer_index]));
             if (heap.mapped_bytes() > target) heap.shrink(target);
             if (heap.mapped_bytes() != target) {
                 throw std::logic_error("failed to restore the protected spill cache");
@@ -2105,7 +2150,7 @@ void SpillMoe::fill(Stream stream) {
     sync_summary();
 }
 
-void SpillMoe::finalize_floor_slots() {
+void Spill::finalize_floor_slots() {
     if (impl_ == nullptr || impl_->layers.empty()) return;
     auto& impl = *impl_;
     const auto view = cache_view(true);
@@ -2121,11 +2166,11 @@ void SpillMoe::finalize_floor_slots() {
     sync_summary();
 }
 
-void SpillMoe::lend_slots(const MoeCacheView& view, std::span<const int> counts, Stream stream,
+void Spill::lend_slots(const CacheView& view, std::span<const int> counts, Stream stream,
                           cuda::VmmReservoir* reservoir) {
     std::vector<cuda::VmmTarget> targets;
     for (const auto& plane : view.planes) {
-        const auto bytes = moe_plane_target_bytes(plane, counts[plane.layer_index]);
+        const auto bytes = plane_target_bytes(plane, counts[plane.layer_index]);
         if (bytes > plane.mapped_bytes) throw std::logic_error("invalid spill loan");
         targets.push_back(cuda::VmmTarget::for_plane(plane, bytes));
     }
@@ -2135,7 +2180,7 @@ void SpillMoe::lend_slots(const MoeCacheView& view, std::span<const int> counts,
     commit_slots(counts, stream);
 }
 
-void SpillMoe::restore_slots(std::span<const int> counts, Stream stream,
+void Spill::restore_slots(std::span<const int> counts, Stream stream,
                              cuda::VmmReservoir* reservoir) {
     auto view = cache_view();
     for (std::size_t i = 0; i < counts.size(); ++i) {
@@ -2144,16 +2189,16 @@ void SpillMoe::restore_slots(std::span<const int> counts, Stream stream,
         }
         view.layers[i].max_slots = counts[i];
     }
-    for (auto& mp : view.planes) mp.max_slots = view.layers[mp.layer_index].max_slots;
+    for (auto& plane : view.planes) plane.max_slots = view.layers[plane.layer_index].max_slots;
     const std::vector<int> committed =
-        restore_moe_vmm(view, impl_->cfg.device_id, reservoir, stream);
+        restore_vmm(view, impl_->cfg.device_id, reservoir, stream);
     if (committed != view.live) commit_slots(committed, stream);
     if (!std::ranges::equal(committed, counts)) {
         perf::state().note("expert_restore_pressure", "retained a partial spill cache");
     }
 }
 
-std::size_t SpillMoe::set_kv_lend_bytes(std::size_t target_lent_bytes, Stream stream) {
+std::size_t Spill::set_kv_lend_bytes(std::size_t target_lent_bytes, Stream stream) {
     if (is_fallback_vmm() || target_lent_bytes == lent_bytes()) return lent_bytes();
     cuda::DeviceScope guard(impl_->cfg.device_id);
     cuda::sync_setup(stream);
@@ -2174,11 +2219,11 @@ std::size_t SpillMoe::set_kv_lend_bytes(std::size_t target_lent_bytes, Stream st
     return lent_bytes();
 }
 
-void SpillMoe::set_reservoir(cuda::VmmReservoir* reservoir) noexcept {
+void Spill::set_reservoir(cuda::VmmReservoir* reservoir) noexcept {
     if (impl_ != nullptr) impl_->reservoir = reservoir;
 }
 
-SpillStats SpillMoe::stats() const noexcept {
+SpillStats Spill::stats() const noexcept {
     SpillStats s{};
     if (impl_ == nullptr) return s;
     const uint64_t hits = impl_->stat_hits.load(std::memory_order_relaxed);
@@ -2209,7 +2254,7 @@ SpillStats SpillMoe::stats() const noexcept {
     return s;
 }
 
-SpillWindow::SpillWindow(SpillMoe* spill, Stream stream, int* pending_settle_rows)
+SpillWindow::SpillWindow(Spill* spill, Stream stream, int* pending_settle_rows)
     : spill_(spill),
       stream_(stream),
       pending_settle_rows_(pending_settle_rows),
@@ -2248,7 +2293,7 @@ void SpillWindow::commit(int next_pending_settle_rows) {
     }
 }
 
-std::size_t SpillMoe::live_reclaimable_bytes() const noexcept {
+std::size_t Spill::live_reclaimable_bytes() const noexcept {
     if (impl_ == nullptr || impl_->is_fallback_vmm) return 0;
     std::size_t reclaimable = 0;
     for (const auto& layer : impl_->layers) {
@@ -2288,7 +2333,7 @@ bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
                                       plane_strides_out);
 }
 
-std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
+std::unique_ptr<Spill> try_create_pinned_hybrid_spill(
     const mem::MemoryPlan& plan, const weights::MoeShape& shape,
     std::span<const cuda::PinnedHost> moe_pinned, std::span<const PinnedSpillLayerBinding> layers,
     bool use_vmm, const gpu::Facts& facts, Stream stream, std::string_view log_prefix) {
@@ -2296,28 +2341,23 @@ std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
         layers.empty()) {
         return nullptr;
     }
-    const auto plan_for_layer = [&](int layer_id) noexcept {
-        for (const mem::LayerExpertPlan& lp : plan.expert_layers) {
-            if (lp.layer == layer_id) return lp;
-        }
-        return mem::LayerExpertPlan{.layer = layer_id, .primary_vram_slots = shape.experts};
-    };
 
-    SpillMoeConfig scfg{};
-    scfg.device_id = plan.cards.empty() ? 0 : plan.cards[0].device_id;
-    scfg.max_decode_rows = k_spill_max_decode_rows;
-    scfg.use_l2_prefetch = true;
-    scfg.use_vmm = use_vmm;
-    scfg.require_profitable = !plan.spill_mode_explicit && plan.gpu_floor_fits_reserved_kv;
-    const bool use_initial_vmm_slots = scfg.use_vmm && cuda::vmm_supported(scfg.device_id);
+    SpillConfig spill_config{};
+    spill_config.device_id = plan.cards.empty() ? 0 : plan.cards[0].device_id;
+    spill_config.max_decode_rows = k_spill_max_decode_rows;
+    spill_config.use_l2_prefetch = true;
+    spill_config.use_vmm = use_vmm;
+    spill_config.require_profitable = !plan.spill_mode_explicit && plan.gpu_floor_fits_reserved_kv;
+    const bool use_initial_vmm_slots = spill_config.use_vmm && cuda::vmm_supported(spill_config.device_id);
 
     std::vector<PinnedSpillLayerBinding> bound_layers;
     int total_spilled_layers = 0;
     for (const PinnedSpillLayerBinding& binding : layers) {
-        const mem::LayerExpertPlan lp = plan_for_layer(binding.layer_id);
-        if (lp.peer_vram_slots != 0 || lp.primary_vram_slots >= shape.experts) continue;
+        const mem::LayerExpertPlan layer_plan =
+            mem::layer_expert_plan_for(plan, binding.layer_id, shape.experts);
+        if (layer_plan.peer_vram_slots != 0 || layer_plan.primary_vram_slots >= shape.experts) continue;
         ++total_spilled_layers;
-        if (lp.primary_vram_slots <= 0 || binding.experts == nullptr) continue;
+        if (layer_plan.primary_vram_slots <= 0 || binding.experts == nullptr) continue;
         const weights::Expert& ex = *binding.experts;
         if (!supports_cpu_miss_compute_layer(
                 ex.w13_format, ex.w13_layout, ex.w2_format, ex.w2_layout, ex.gate_up, shape.hidden,
@@ -2327,7 +2367,7 @@ std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
         }
         SpillLayerSpec desc{};
         desc.layer = binding.layer_id;
-        desc.vram_slots = lp.primary_vram_slots;
+        desc.vram_slots = layer_plan.primary_vram_slots;
         desc.slot_weight = 1.0f;
         desc.shape = shape;
         if (!resolve_pinned_host_experts(moe_pinned, ex, desc.shape, desc.host_experts,
@@ -2337,14 +2377,14 @@ std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
         desc.w13_stride_bytes = desc.plane_strides[0];
         desc.w2_stride_bytes = desc.plane_strides[3];
         if (use_initial_vmm_slots) desc.initial_slots = std::min(desc.vram_slots, desc.shape.top_k);
-        scfg.layers.push_back(desc);
+        spill_config.layers.push_back(desc);
         bound_layers.push_back(binding);
     }
-    if (scfg.layers.empty() || static_cast<int>(scfg.layers.size()) != total_spilled_layers) {
+    if (spill_config.layers.empty() || static_cast<int>(spill_config.layers.size()) != total_spilled_layers) {
         return nullptr;
     }
 
-    auto spill = SpillMoe::create(scfg, facts, stream);
+    auto spill = Spill::create(spill_config, facts, stream);
     if (!spill) {
         char msg[192];
         std::snprintf(msg, sizeof(msg),

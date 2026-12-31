@@ -750,18 +750,6 @@ constexpr TensorNamingSchema k_deepseek_schema{
     .sidecar_drafter = sidecar_drafter,
 };
 
-spec::Kind drafter_for_path(const std::filesystem::path& path) {
-    if (spec::dflash2::is_dflash2_checkpoint(path)) return spec::Kind::dflash2;
-    if (path.empty()) return spec::Kind::none;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return spec::Kind::none;
-    try {
-        return sidecar_drafter(weights::checkpoint::Bundle(path));
-    } catch (const std::exception&) {
-        return spec::Kind::none;
-    }
-}
-
 }  // namespace
 
 WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Schedule& sched,
@@ -929,12 +917,14 @@ mem::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     std::array<RatioGroup, 3> ratio_groups{};
     std::size_t num_ratio_groups = 0;
     int min_ratio = 0;
+    int max_ratio = 1;
     int num_kv_sources = 0;
     for (int l = 0; l < cfg.num_layers; ++l) {
         if (!sched.is_kv_source(l)) continue;
         const int r = std::max(1, sched.compress_ratio_of(l));
         ++num_kv_sources;
         min_ratio = (min_ratio == 0) ? r : std::min(min_ratio, r);
+        max_ratio = std::max(max_ratio, r);
         bool merged = false;
         for (std::size_t g = 0; g < num_ratio_groups; ++g) {
             if (ratio_groups[g].ratio == r) {
@@ -1061,6 +1051,10 @@ mem::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
     fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
     fp.bytes_per_verify_row = probe_kv.bytes_per_verify_row;
+    fp.warm_graphs = warm_graph_profile({
+        .has_drafter = in.has_drafter,
+        .max_compress_ratio = max_ratio,
+    });
     return fp;
 }
 
@@ -1133,7 +1127,7 @@ const Family& family() noexcept {
                           .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = 0},
             },
-        .drafter_for_path = &drafter_for_path,
+        .drafter_for_path = &models::sidecar_drafter_for_path<&sidecar_drafter>,
         .probe_vision = &probe_vision,
     };
     return k_family;

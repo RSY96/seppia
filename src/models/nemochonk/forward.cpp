@@ -90,17 +90,6 @@ bool is_side_stream_safe_dense(const weights::Dense& w) noexcept {
            w.format == F::mxfp8_block32 || w.format == F::nvfp4;
 }
 
-std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
-    if (d.data == nullptr || d.rows <= 0 || d.cols <= 0) return 0;
-    if (d.format == weights::QuantFormat::bf16) {
-        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols) * 2u;
-    }
-    if (d.format == weights::QuantFormat::fp8 || d.format == weights::QuantFormat::mxfp8) {
-        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols);
-    }
-    return 0;
-}
-
 const StackedProjGroup& mixer_in_proj_of(const LayerWeights& lw) noexcept {
     return (lw.mixer == MixerKind::gdp) ? lw.gdp.in_proj : lw.dsa.in_proj;
 }
@@ -137,7 +126,7 @@ void launch_latent_router_chunked(const __nv_bfloat16* x_bf16, int rows,
 void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& w2, float act_clamp,
                     nn::Tensor<const __nv_bfloat16> x, const seppia::kernels::dense::Q8Scratch* x_q8,
                     nn::Tensor<__nv_bfloat16> out, const gpu::Facts& facts,
-                    const gpu::Paths& paths) {
+                    const gpu::Paths& paths, bool prefer_a16_decode = false) {
     const int rows = x.rows;
     const int hidden = w1.rows;
     if (x_q8 != nullptr && x_q8->qs != nullptr && x_q8->ds != nullptr &&
@@ -164,13 +153,20 @@ void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& 
         if (!c.is_measuring()) {
             seppia::kernels::norm::squared_relu_tanh(h.data, h.numel(), act_clamp, c.stream);
         }
-        nn::Linear{w2, nullptr, &facts, &paths}.forward(c, h, out);
+        nn::Linear{.w = w2, .facts = &facts, .paths = &paths, .prefer_a16_decode = prefer_a16_decode}
+            .forward(c, h, out);
         return;
     }
     nn::Mlp{
-        .fc1 = nn::Linear{w1, nullptr, &facts, &paths},
+        .fc1 = nn::Linear{.w = w1,
+                          .facts = &facts,
+                          .paths = &paths,
+                          .prefer_a16_decode = prefer_a16_decode},
         .up = {},
-        .fc2 = nn::Linear{w2, nullptr, &facts, &paths},
+        .fc2 = nn::Linear{.w = w2,
+                          .facts = &facts,
+                          .paths = &paths,
+                          .prefer_a16_decode = prefer_a16_decode},
         .act = Activation::squared_relu_tanh,
         .chunk_rows = 4096,
         .act_clamp = act_clamp,
@@ -260,7 +256,7 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
     const auto gi = static_cast<std::size_t>(lw.gdp_index);
 
     std::array<__nv_bfloat16*, 6> sl{};
-    lw.gdp.in_proj.forward(c, x, facts(), paths(), sl, 3, x_q8);
+    lw.gdp.in_proj.forward(c, x, facts(), paths(), sl, 3, x_q8, !is_prefill);
     __nv_bfloat16* const qkv_raw = sl[0];
     const __nv_bfloat16* const z = sl[3];
     const __nv_bfloat16* const a = sl[4];
@@ -298,9 +294,14 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
 
     nn::Tensor<__nv_bfloat16> qkv_conv{};
     nn::Tensor<__nv_bfloat16> gdp_out{};
+    nn::Tensor<float> gdp_out_f32{};
     if (!use_fused_solo) {
         qkv_conv = c.alloc<__nv_bfloat16>(rows, ch);
-        gdp_out = c.alloc<__nv_bfloat16>(rows, out_dim);
+        if (is_prefill) {
+            gdp_out = c.alloc<__nv_bfloat16>(rows, out_dim);
+        } else {
+            gdp_out_f32 = c.alloc<float>(rows, out_dim);
+        }
     }
     auto gated = c.alloc<__nv_bfloat16>(rows, out_dim);
     const std::size_t wy_ws_bytes =
@@ -376,11 +377,11 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
             }
             kernels::gdp_decode_slots(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                       state_->gdp_rec[gi], state_->gdp_rec_slot_stride, slots_dev,
-                                      bucket_slots, gdp_out.data, gshape, !defer_gdp, c.stream,
-                                      enable_pdl);
-            kernels::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+                                      bucket_slots, gdp_out_f32.data, gshape, !defer_gdp, c.stream,
+                                      enable_pdl, true);
+            kernels::gdp_mamba2_norm_gate(gdp_out_f32.data, z, lw.gdp.o_norm, gated.data, rows,
                                           gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream,
-                                          wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl);
+                                          wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl, true);
         } else {
             float* const cstate = state_->gdp_conv[gi] + conv_off;
             float* const rstate = state_->gdp_rec[gi] + rec_off;
@@ -400,11 +401,11 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                     ? reinterpret_cast<const uint8_t*>(tree_spec_dev->parent)
                     : nullptr;
             kernels::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias, rstate,
-                                gdp_out.data, rows, gshape, !defer_gdp, tree_parent_dev, c.stream,
-                                &pdl_only);
-            kernels::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+                                gdp_out_f32.data, rows, gshape, !defer_gdp, tree_parent_dev,
+                                c.stream, &pdl_only, true);
+            kernels::gdp_mamba2_norm_gate(gdp_out_f32.data, z, lw.gdp.o_norm, gated.data, rows,
                                           gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream,
-                                          wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl);
+                                          wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl, true);
         }
     }
 
@@ -415,7 +416,8 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
         }
         return;
     }
-    nn::Linear{lw.gdp.wo, nullptr, &facts(), &paths()}.forward(c, gated, out);
+    nn::Linear{.w = lw.gdp.wo, .facts = &facts(), .paths = &paths(), .prefer_a16_decode = !is_prefill}
+        .forward(c, gated, out);
 }
 
 void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
@@ -435,7 +437,7 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                          static_cast<float>(model_.indexer_q_heads));
 
     std::array<__nv_bfloat16*, 5> sl{};
-    lw.dsa.in_proj.forward(c, x, facts(), paths(), sl, 0, x_q8);
+    lw.dsa.in_proj.forward(c, x, facts(), paths(), sl, 0, x_q8, !is_prefill);
     const __nv_bfloat16* const q = sl[0];
     const __nv_bfloat16* const k = sl[1];
     const __nv_bfloat16* const v = sl[2];
@@ -606,7 +608,11 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
             .forward(c, x, q_norm);
         auto q_idx =
             c.alloc<__nv_bfloat16>(rows, model_.indexer_q_heads * model_.indexer_head_dim);
-        nn::Linear{lw.dsa.idx_wq_b, nullptr, &facts(), &paths()}.forward(c, q_norm, q_idx);
+        nn::Linear{.w = lw.dsa.idx_wq_b,
+                   .facts = &facts(),
+                   .paths = &paths(),
+                   .prefer_a16_decode = !is_prefill}
+            .forward(c, q_norm, q_idx);
 
         auto sel_blocks = c.alloc<int32_t>(rows, top_blocks);
         auto sel_counts = c.alloc<int32_t>(rows, 1);
@@ -815,7 +821,8 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
         }
     }
 
-    nn::Linear{lw.dsa.wo, nullptr, &facts(), &paths()}.forward(c, attn_out, out);
+    nn::Linear{.w = lw.dsa.wo, .facts = &facts(), .paths = &paths(), .prefer_a16_decode = !is_prefill}
+        .forward(c, attn_out, out);
 }
 
 void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
@@ -846,7 +853,11 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
 
     if (overlap_spill || overlap_resident) {
         out.x_lat = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
-        nn::Linear{moe_w.latent_down, nullptr, &facts(), &paths()}.forward(c, x_routed, out.x_lat);
+        nn::Linear{.w = moe_w.latent_down,
+                   .facts = &facts(),
+                   .paths = &paths(),
+                   .prefer_a16_decode = true}
+            .forward(c, x_routed, out.x_lat);
         if (!c.is_measuring()) {
             launch_latent_router_chunked(x_routed.data, rows, moe_w.router_w, moe_w.router_bias,
                                          out.idx_raw.data, out.wts.data, model_, *state_, facts(),
@@ -943,8 +954,11 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
             x_lat_view = {pre_x_lat, rows, arch.moe_latent_dim};
         } else {
             x_lat_buf = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
-            nn::Linear{moe_w.latent_down, nullptr, &facts(), &paths()}.forward(c, x_routed,
-                                                                               x_lat_buf);
+            nn::Linear{.w = moe_w.latent_down,
+                       .facts = &facts(),
+                       .paths = &paths(),
+                       .prefer_a16_decode = !is_prefill}
+                .forward(c, x_routed, x_lat_buf);
             x_lat_view = x_lat_buf;
         }
     };
@@ -987,7 +1001,7 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
         !is_prefill && !use_spill_moe && !cached_dec && pre_idx_remapped == nullptr &&
         cache_wave_rows >= 1 && rows <= max_resident_rows;
     const bool resident_dec =
-        !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= max_resident_rows;
+        !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= k_max_step_rows;
     const bool use_decode_path =
         spill_decode_path || (pre_idx_remapped != nullptr && pre_wts != nullptr) || resident_dec ||
         cached_dec || cached_wave_decode;
@@ -1000,7 +1014,7 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
     if (overlap_shared) {
         nn::Ctx shared_m = nn::Ctx::measure();
         run_sqrelu_mlp(shared_m, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared,
-                       x_shared_q8, shared_out, facts(), paths());
+                       x_shared_q8, shared_out, facts(), paths(), !is_prefill);
         auto shared_ws = c.alloc_ws(shared_m.peak_bytes);
         if (!c.is_measuring()) {
             shared_fork.emplace(c.stream, state_->shared_stream_.get(), state_->ev_shared_start_,
@@ -1008,12 +1022,12 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
             nn::Ctx c_shared =
                 nn::Ctx::over(shared_ws.data, shared_ws.bytes, shared_fork->stream());
             run_sqrelu_mlp(c_shared, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared,
-                           x_shared_q8, shared_out, facts(), paths());
+                           x_shared_q8, shared_out, facts(), paths(), !is_prefill);
             shared_fork->mark_done();
         }
     } else {
         run_sqrelu_mlp(c, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared, x_shared_q8,
-                       shared_out, facts(), paths());
+                       shared_out, facts(), paths(), !is_prefill);
     }
 
     ensure_x_lat();
@@ -1189,7 +1203,11 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
                                                                                  lat_norm);
     }
 
-    nn::Linear{moe_w.latent_up, nullptr, &facts(), &paths()}.forward(c, lat_norm, routed_out);
+    nn::Linear{.w = moe_w.latent_up,
+               .facts = &facts(),
+               .paths = &paths(),
+               .prefer_a16_decode = !is_prefill}
+        .forward(c, lat_norm, routed_out);
     if (shared_fork) shared_fork->join();
 }
 
@@ -1350,11 +1368,11 @@ void Model::emit_transformer_block(
     const float* const steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
     if (lw.ffn == FfnKind::dense) {
         run_sqrelu_mlp(c, lw.dense_ffn.w1, lw.dense_ffn.w2, arch.act_clamp, x_ffn, ffn_q8, ffn_out,
-                       facts(), paths());
+                       facts(), paths(), !is_prefill);
         if (!c.is_measuring()) emit_post_block_write(ffn_out.data, nullptr, steer_f32);
     } else if (lw.ffn == FfnKind::moe) {
         nn::Tensor<const __nv_bfloat16> x_routed = pre_moe_shortcut ? x_moe_pre : x_ffn;
-        const std::size_t l2_warm_b = dense_l2_warm_bytes(lw.moe.latent_up);
+        const std::size_t l2_warm_b = nn::dense_l2_warm_bytes(lw.moe.latent_up);
         run_latent_moe_exec(c, lw.moe, x_ffn, x_routed, ffn_out, moe_routed_out, rows, is_prefill,
                             &moe_fork, ffn_q8, l2_warm_b > 0 ? lw.moe.latent_up.data : nullptr,
                             l2_warm_b);
@@ -1480,20 +1498,23 @@ void Model::measure_and_alloc_decode_scratch() {
             for (bool paged : {false, true}) {
                 if (paged && dummy_slots == nullptr) continue;
                 const int b_slots = paged ? std::min(r, slots_.max_slots) : 1;
-                const nn::HeadSamplePath hp = (r > k_max_decode_m && !paged && pruned_head_.ready)
-                                                  ? nn::HeadSamplePath::pruned_argmax
-                                                  : nn::HeadSamplePath::dense_logits;
                 const nn::StepKind sk =
                     paged ? nn::StepKind::batch_verify
                           : (r > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode);
-                const nn::StepKey key = make_step_key(
-                    r, b_slots, static_cast<uint8_t>(hp), static_cast<uint8_t>(sk),
-                    sp ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0});
-                nn::Ctx m = nn::Ctx::measure();
-                emit_step_body(m, key, r, 0, nullptr, nullptr, nullptr,
-                               paged ? dummy_slots : nullptr, b_slots, false, false, nullptr, 0,
-                               state_->dev_logits, state_->dev_y_final, 0);
-                peak = std::max(peak, m.total_bytes());
+                const auto measure_with = [&](nn::HeadSamplePath hp) {
+                    const nn::StepKey key = make_step_key(
+                        r, b_slots, static_cast<uint8_t>(hp), static_cast<uint8_t>(sk),
+                        sp ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0});
+                    nn::Ctx m = nn::Ctx::measure();
+                    emit_step_body(m, key, r, 0, nullptr, nullptr, nullptr,
+                                   paged ? dummy_slots : nullptr, b_slots, false, false, nullptr, 0,
+                                   state_->dev_logits, state_->dev_y_final, 0);
+                    peak = std::max(peak, m.total_bytes());
+                };
+                measure_with(nn::HeadSamplePath::dense_logits);
+                if (r > k_max_decode_m && pruned_head_.ready) {
+                    measure_with(nn::HeadSamplePath::pruned_argmax);
+                }
             }
         }
     }
@@ -1602,8 +1623,7 @@ std::size_t Model::measure_prefill_scratch_bytes(int target) {
     const int t = std::max(target, 64);
     std::size_t need = 4096;
     for (int p : nn::prefill_measure_grid(t)) {
-        const int probe_pos0 =
-            kv::is_sealed(kv_.format) ? std::max(0, std::min(kv_.max_ctx, 16384) - p) : 0;
+        const int probe_pos0 = kv::is_sealed(kv_.format) ? std::max(0, kv_.max_ctx - p) : 0;
         for (bool sp : {false, true}) {
             const nn::StepKey key = make_step_key(
                 0, 1, k_head_prefill_last, static_cast<uint8_t>(nn::StepKind::linear_decode),
@@ -1740,7 +1760,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
             std::min(kv_.max_ctx, std::max(staged_chunk_cap, k_spill_staged_prefill_chunk_tokens));
     }
     VramLoan scratch_loan;
-    moe::SpillMoe::PrefillScope spill_scope;
+    moe::Spill::PrefillScope spill_scope;
     struct SpillPrefillCleanup {
         State* st = nullptr;
         Stream stream = nullptr;

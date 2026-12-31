@@ -125,10 +125,11 @@ class MtpBackend final : public spec::MtpBackend {
           min_confidence(settings.min_confidence) {
         constexpr int k_mtp_calibrated_max_depth = 6;
         const int base_depth = weights->cfg.depth > 0 ? weights->cfg.depth : k_mtp_default_depth;
-        const int req_depth =
-            settings.max_tokens_explicit && settings.max_tokens > 0
-                ? settings.max_tokens
-                : std::max(base_depth, k_mtp_calibrated_max_depth);
+        const int req_depth = settings.max_tokens_explicit && settings.max_tokens > 0
+                                  ? settings.max_tokens
+                                  : (is_offloaded_mtp()
+                                         ? base_depth
+                                         : std::max(base_depth, k_mtp_calibrated_max_depth));
         max_steps =
             std::clamp(req_depth, 1, std::min(k_max_decode_m - 1, spec::k_mtp_staging_max_steps));
         if (!settings.max_tokens_explicit && settings.max_verify_nodes >= 2) {
@@ -193,7 +194,7 @@ class MtpBackend final : public spec::MtpBackend {
             .embed_on_host = rt.weights().embed_on_host,
             .graphs_enabled = rt.graphs_enabled(),
             .has_taps = true,
-            .enable_calibrated_chain = true,
+            .enable_calibrated_chain = !is_offloaded_mtp(),
             .max_tokens_explicit = max_tokens_explicit,
             .min_confidence_explicit = min_confidence_explicit,
             .min_confidence = min_confidence,
@@ -503,7 +504,11 @@ class MtpBackend final : public spec::MtpBackend {
         }
 
         auto x = c.alloc<__nv_bfloat16>(rows, dim);
-        nn::Linear{weights->eh_proj, nullptr, &rt.facts(), &rt.paths()}.forward(c, eh_cat, x);
+        nn::Linear{.w = weights->eh_proj,
+                   .facts = &rt.facts(),
+                   .paths = &rt.paths(),
+                   .prefer_a16_decode = true}
+            .forward(c, eh_cat, x);
 
         nn::Tensor<__nv_bfloat16> x_moe_pre{};
         const bool pre_moe_shortcut = !keys_only && weights->cfg.is_moe &&
@@ -522,7 +527,7 @@ class MtpBackend final : public spec::MtpBackend {
 
         const std::size_t n_slices = weights->dsa.in_proj.slices.size();
         std::vector<__nv_bfloat16*> sl(n_slices, nullptr);
-        weights->dsa.in_proj.forward(c, x_attn, rt.facts(), rt.paths(), sl, 0);
+        weights->dsa.in_proj.forward(c, x_attn, rt.facts(), rt.paths(), sl, 0, nullptr, true);
         const __nv_bfloat16* const q = sl[0];
         const __nv_bfloat16* const k = sl[1];
         const __nv_bfloat16* const v = sl[2];
@@ -632,8 +637,11 @@ class MtpBackend final : public spec::MtpBackend {
                                                 weights->cfg.dsa_norm_eps}
                 .forward(c, x_attn, q_norm);
             auto q_idx = c.alloc<__nv_bfloat16>(rows, idx_h * idx_d);
-            nn::Linear{weights->dsa.idx_wq_b, nullptr, &rt.facts(), &rt.paths()}.forward(c, q_norm,
-                                                                                         q_idx);
+            nn::Linear{.w = weights->dsa.idx_wq_b,
+                       .facts = &rt.facts(),
+                       .paths = &rt.paths(),
+                       .prefer_a16_decode = true}
+                .forward(c, q_norm, q_idx);
             auto sel_blocks = c.alloc<int32_t>(rows, top_blocks);
             auto sel_counts = c.alloc<int32_t>(rows, 1);
             selected_blocks_ptr = sel_blocks.data;
@@ -766,7 +774,11 @@ class MtpBackend final : public spec::MtpBackend {
         }
 
         auto o_proj = c.alloc<__nv_bfloat16>(rows, dim);
-        nn::Linear{weights->dsa.wo, nullptr, &rt.facts(), &rt.paths()}.forward(c, attn_out, o_proj);
+        nn::Linear{.w = weights->dsa.wo,
+                   .facts = &rt.facts(),
+                   .paths = &rt.paths(),
+                   .prefer_a16_decode = true}
+            .forward(c, attn_out, o_proj);
         nn::add_inplace(c, x, o_proj);
 
         auto x_ffn = c.alloc<__nv_bfloat16>(rows, dim);
@@ -783,9 +795,15 @@ class MtpBackend final : public spec::MtpBackend {
         } else {
             auto ffn_out = c.alloc<__nv_bfloat16>(rows, dim);
             nn::Mlp dense_mlp{
-                .fc1 = nn::Linear{weights->dense_ffn.w1, nullptr, &rt.facts(), &rt.paths()},
+                .fc1 = nn::Linear{.w = weights->dense_ffn.w1,
+                                  .facts = &rt.facts(),
+                                  .paths = &rt.paths(),
+                                  .prefer_a16_decode = true},
                 .up = {},
-                .fc2 = nn::Linear{weights->dense_ffn.w2, nullptr, &rt.facts(), &rt.paths()},
+                .fc2 = nn::Linear{.w = weights->dense_ffn.w2,
+                                  .facts = &rt.facts(),
+                                  .paths = &rt.paths(),
+                                  .prefer_a16_decode = true},
                 .act = Activation::squared_relu_tanh,
                 .chunk_rows = 4096,
                 .act_clamp = arch.act_clamp,
@@ -961,6 +979,13 @@ class MtpBackend final : public spec::MtpBackend {
         shortlist_obs = 0;
         shortlist_win_pos = 0;
         shortlist_escalated_128k = false;
+    }
+
+  private:
+    bool is_offloaded_mtp() const noexcept {
+        return (weights != nullptr && weights->moe.spill_index >= 0 &&
+                rt.weights().spill_moe != nullptr) ||
+               rt.batch_spec().has_offloaded_experts;
     }
 };
 

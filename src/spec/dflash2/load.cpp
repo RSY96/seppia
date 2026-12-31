@@ -512,7 +512,12 @@ WeightSet load_weights(const Config& cfg, const weights::checkpoint::Bundle& bun
     const weights::QuantFormat selector_proj_target =
         native_nvfp4_heavy ? weights::QuantFormat::bf16 : format;
     const auto linear = [&](const weights::Dense& w) {
-        return nn::Linear{w, nullptr, &facts, &paths, k_ctx_chunk_rows, k_blas_ws_bytes};
+        return nn::Linear{.w = w,
+                          .facts = &facts,
+                          .paths = &paths,
+                          .chunk_rows = k_ctx_chunk_rows,
+                          .blas_workspace_bytes = k_blas_ws_bytes,
+                          .prefer_a16_decode = true};
     };
     const auto matrix = [&](const std::string& name, int rows, int cols, weights::QuantFormat fmt,
                             int group = 128) {
@@ -655,7 +660,7 @@ std::size_t pinned_bytes(const Config& cfg, const ShortlistTierPlan& plan, bool 
                            : 0;
     const auto runtime = pin(k_cascade_io_bytes) + pin(sizeof(BatchDeviceParams)) +
                          pin(plan.hot_pin_bytes()) + embed;
-    return pin(host_codebook_bytes) + std::max(uploads, runtime);
+    return pin(host_codebook_bytes) + uploads + runtime;
 }
 
 struct Candidate {

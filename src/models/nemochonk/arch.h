@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/checked.h"
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "mem/graph_cost.h"
 #include "seppia/engine.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
@@ -81,9 +83,6 @@ inline constexpr int k_img_end_token_id = 13;
 
 inline constexpr float k_clip_mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
 inline constexpr float k_clip_std[3] = {0.26862954f, 0.26130258f, 0.27577711f};
-
-inline constexpr std::string_view k_supported_kv_formats =
-    "bf16, fp8, int8, seal4, seal42, seal3, seal2";
 
 enum class MixerKind : uint8_t {
     gdp = 0,
@@ -178,13 +177,6 @@ struct ArchConfig {
     MtpConfig mtp{};
 };
 
-inline std::size_t checked_mul_bytes(std::size_t a, std::size_t b, const char* what) {
-    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
-        throw std::overflow_error(std::string("nemochonk: size overflow in ") + what);
-    }
-    return a * b;
-}
-
 inline Schedule parse_hybrid_pattern(std::string_view pattern) {
     if (pattern.empty()) {
         throw std::invalid_argument("nemochonk: empty hybrid_layer_pattern");
@@ -269,37 +261,6 @@ inline Schedule schedule_from_gguf_arrays(int block_count,
     return parse_hybrid_pattern(pattern);
 }
 
-constexpr std::optional<kv::Format> resolve_kv_format(kv::Format requested) noexcept {
-    switch (requested) {
-        case kv::Format::bf16:
-        case kv::Format::fp8:
-        case kv::Format::int8:
-        case kv::Format::seal4:
-        case kv::Format::seal42:
-        case kv::Format::seal3:
-        case kv::Format::seal2:
-            return requested;
-        case kv::Format::k8v4:
-        case kv::Format::int4:
-        case kv::Format::fp4:
-        case kv::Format::tq4:
-        case kv::Format::tq3:
-            return std::nullopt;
-    }
-    return std::nullopt;
-}
-
-constexpr bool is_supported_kv_format(kv::Format fmt) noexcept {
-    return resolve_kv_format(fmt).has_value();
-}
-
-inline kv::Format require_kv_format(kv::Format requested) {
-    if (const auto ok = resolve_kv_format(requested); ok.has_value()) return *ok;
-    throw std::invalid_argument(
-        "nemochonk: unsupported KV format '" + std::string(kv::name_of(requested)) +
-        "' (supported: " + std::string(k_supported_kv_formats) + ")");
-}
-
 constexpr ModelConfig default_nano_model_config() noexcept {
     return ModelConfig{
         .hidden = k_hidden,
@@ -380,7 +341,7 @@ struct KvLayerBytes {
 
 constexpr KvLayerBytes single_layer_kv_bytes(kv::Format fmt, int tokens,
                                              const ModelConfig& cfg) noexcept {
-    if (!is_supported_kv_format(fmt) || tokens <= 0) return {};
+    if (!kv::is_supported_format(fmt) || tokens <= 0) return {};
     const int kvh = cfg.kv_heads > 0 ? cfg.kv_heads : k_kv_heads;
     const int hd = cfg.head_dim > 0 ? cfg.head_dim : k_head_dim;
     const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_dim;
@@ -536,13 +497,38 @@ inline void validate_arch_config(const ArchConfig& arch) {
     if (arch.has_vision) {
         validate_vision_config(arch.vision);
     }
-    (void)checked_mul_bytes(static_cast<std::size_t>(std::max(1, cfg.vocab_size)),
-                            static_cast<std::size_t>(cfg.hidden), "vocab*hidden");
-    (void)checked_mul_bytes(static_cast<std::size_t>(arch.schedule.num_gdp),
-                            gdp_rec_layer_elems(cfg.gdn_k_heads, cfg.gdn_head_dim,
-                                                arch.gdp_v_head_dim) *
-                                sizeof(float),
-                            "gdp_state");
+    (void)checked::mul_bytes(static_cast<std::size_t>(std::max(1, cfg.vocab_size)),
+                             static_cast<std::size_t>(cfg.hidden), "nemochonk: vocab*hidden");
+    (void)checked::mul_bytes(static_cast<std::size_t>(arch.schedule.num_gdp),
+                             gdp_rec_layer_elems(cfg.gdn_k_heads, cfg.gdn_head_dim,
+                                                 arch.gdp_v_head_dim) *
+                                 sizeof(float),
+                             "nemochonk: gdp_state");
+}
+
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_topk_verify | mem::k_warm_dense_decode | mem::k_warm_seal_after;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    mem::WarmFlags flags = k_base_warm_flags;
+    if (in.fast_head) flags |= mem::k_warm_fast_head;
+    if (in.record_taps) flags |= mem::k_warm_record_taps;
+    const int sparse_mult = in.has_sparse_attn ? 2 : 1;
+    const int tap_mult = in.record_taps ? 2 : 1;
+    const int solo_1 = (1 + (in.fast_head ? 1 : 0)) * sparse_mult * tap_mult;
+    const int base_verify_heads = 1 + (in.fast_head ? 1 : 0);
+    const int extra_verify_solo =
+        in.has_drafter ? (k_max_decode_m - 1) * base_verify_heads * sparse_mult * tap_mult : 0;
+    const int extra_verify_solo_gpu_embed =
+        (in.has_drafter && in.fast_head) ? (k_max_decode_m - 1) * sparse_mult * tap_mult : 0;
+    return mem::WarmGraphProfile{
+        .flags = flags,
+        .max_decode_m = k_max_decode_m,
+        .extra_solo_graphs = solo_1,
+        .extra_verify_solo_graphs = extra_verify_solo,
+        .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
+        .doubles_sparse_batches = in.has_sparse_attn,
+    };
 }
 
 }  // namespace seppia::models::nemochonk

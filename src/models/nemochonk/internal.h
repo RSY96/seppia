@@ -145,7 +145,8 @@ struct StackedProjGroup {
     void forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const gpu::Facts& facts,
                  const gpu::Paths& paths, std::span<__nv_bfloat16*> out_slices,
                  int contiguous_prefix_slices = 0,
-                 const seppia::kernels::dense::Q8Scratch* q8_in = nullptr) const;
+                 const seppia::kernels::dense::Q8Scratch* q8_in = nullptr,
+                 bool prefer_a16_decode = false) const;
 };
 
 struct WideResWeights {
@@ -222,8 +223,8 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::unique_ptr<moe::SpillMoe> spill_moe;
-    moe::MoeCache moe_cache;
+    std::unique_ptr<moe::Spill> spill_moe;
+    moe::Cache moe_cache;
     int mtp_spill_index = -1;
     std::filesystem::path mtp_spill_source_path;
     int moe_host_layers = 0;
@@ -354,7 +355,7 @@ struct State {
     seppia::kernels::TreeCommit* dev_tree_commit = nullptr;
     int32_t* dev_tree_emitted = nullptr;
 
-    moe::SpillMoe::PrefillScope* active_spill_prefill = nullptr;
+    moe::Spill::PrefillScope* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
 
     int cur_pos = 0;

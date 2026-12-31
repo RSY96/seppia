@@ -88,7 +88,7 @@ std::vector<uint16_t> read_tensor_bf16(const weights::checkpoint::Bundle& bundle
     const weights::checkpoint::TensorInfo* ti = bundle.find(name);
     SEPPIA_CHECK(ti != nullptr, "nemochonk::load: missing tensor " + std::string(name));
     const std::size_t n =
-        checked_mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
+        checked::mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
                           "bf16 tensor");
     std::vector<uint16_t> out(n);
     if (ti->storage == weights::Storage::bf16) {
@@ -236,7 +236,7 @@ std::optional<weights::Dense> load_lm_head_q6(
 
     const std::size_t row_q6_bytes = static_cast<std::size_t>(hidden / 256) * std::size_t{210};
     const std::size_t q6_total_bytes =
-        checked_mul_bytes(static_cast<std::size_t>(vocab), row_q6_bytes, "lm_head q6_k");
+        checked::mul_bytes(static_cast<std::size_t>(vocab), row_q6_bytes, "lm_head q6_k");
     if (ti->bytes <= q6_total_bytes) return std::nullopt;
 
     const int n_threads = std::clamp(os::probe_cpu_topology().usable_physical_cores, 1, 16);
@@ -314,7 +314,7 @@ std::optional<weights::Dense> load_lm_head_q6(
         });
     } else {
         const std::size_t total_elems =
-            checked_mul_bytes(static_cast<std::size_t>(vocab), static_cast<std::size_t>(hidden),
+            checked::mul_bytes(static_cast<std::size_t>(vocab), static_cast<std::size_t>(hidden),
                               "lm_head f32 elems");
         const std::vector<float> f32_all = read_tensor_f32(bundle, raw_name, total_elems);
         upload_q6_chunks([&](int r0, int cur) {
@@ -349,15 +349,15 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
     std::size_t w2_exp_bytes, std::size_t& out_w2_plane_off, std::size_t& out_layer_stride) {
     constexpr std::size_t k_align = os::DirectWriter::k_align_bytes;
     const std::size_t w1_plane_bytes =
-        checked_mul_bytes(static_cast<std::size_t>(num_experts), w1_exp_bytes, "repack w1 plane");
+        checked::mul_bytes(static_cast<std::size_t>(num_experts), w1_exp_bytes, "repack w1 plane");
     const std::size_t w2_plane_bytes =
-        checked_mul_bytes(static_cast<std::size_t>(num_experts), w2_exp_bytes, "repack w2 plane");
+        checked::mul_bytes(static_cast<std::size_t>(num_experts), w2_exp_bytes, "repack w2 plane");
     const std::size_t w1_aligned = math::align_up(w1_plane_bytes, k_align);
     const std::size_t w2_aligned = math::align_up(w2_plane_bytes, k_align);
     const std::size_t layer_stride = w1_aligned + w2_aligned;
     const std::size_t total_file_bytes =
         sizeof(RepackedMxfp4Header) +
-        checked_mul_bytes(spilled_blocks.size(), layer_stride, "repack total bytes");
+        checked::mul_bytes(spilled_blocks.size(), layer_stride, "repack total bytes");
     out_w2_plane_off = w1_aligned;
     out_layer_stride = layer_stride;
 
@@ -740,7 +740,8 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                                const gpu::Facts& facts, const gpu::Paths& paths,
                                std::span<__nv_bfloat16*> out_slices,
                                int contiguous_prefix_slices,
-                               const seppia::kernels::dense::Q8Scratch* q8_in) const {
+                               const seppia::kernels::dense::Q8Scratch* q8_in,
+                               bool prefer_a16_decode) const {
     SEPPIA_CHECK(out_slices.size() == slices.size(),
                  "StackedProjGroup::forward: out_slices size mismatch");
     const int rows = x.rows;
@@ -757,6 +758,7 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                 }
             } else {
                 nn::Linear lin{runs[r], nullptr, &facts, &paths};
+                lin.prefer_a16_decode = prefer_a16_decode;
                 lin.forward(c, x, dst);
             }
         }
@@ -776,6 +778,7 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
             }
         } else {
             nn::Linear lin{runs[r], nullptr, &facts, &paths};
+            lin.prefer_a16_decode = prefer_a16_decode;
             run_outs[r] = lin(c, x);
         }
     }
@@ -931,10 +934,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     auto finish_reordered_bf16_dev = [&](cuda::Heap& heap, std::string_view canonical,
                                          void* bf16_dev, int rows, int cols, int gdp_heads,
                                          int gdp_head_dim) -> weights::Dense {
-        const std::size_t elems = checked_mul_bytes(
+        const std::size_t elems = checked::mul_bytes(
             static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "quant dense elems");
         const std::size_t bf16_bytes =
-            checked_mul_bytes(elems, sizeof(uint16_t), "quant dense bf16");
+            checked::mul_bytes(elems, sizeof(uint16_t), "quant dense bf16");
         fold_lora_bf16_inplace(canonical, bf16_dev, rows, cols);
         std::vector<uint16_t> bf16_host(elems);
         CUDA_CHECK(cudaMemcpyAsync(bf16_host.data(), bf16_dev, bf16_bytes, cudaMemcpyDeviceToHost,
@@ -964,10 +967,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                     false, false, nullptr);
             const weights::Dense q_w = q_loader.load_dense(src_name, rows, cols, k_nc_dense_cfg);
             q_loader.flush();
-            const std::size_t elems = checked_mul_bytes(
+            const std::size_t elems = checked::mul_bytes(
                 static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "quant elems");
             const std::size_t bf16_bytes =
-                checked_mul_bytes(elems, sizeof(uint16_t), "quant bf16");
+                checked::mul_bytes(elems, sizeof(uint16_t), "quant bf16");
             if (!reorder_gdp_updates) {
                 void* dst = heap.alloc(bf16_bytes, weights::k_align_bytes);
                 seppia::kernels::dense::dequant_rows(q_w, dst, stream);
@@ -1014,10 +1017,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
              scale_ti->storage == weights::Storage::fp8_e8m0) &&
             (cols % 32) == 0) {
             const std::size_t expect_w =
-                checked_mul_bytes(static_cast<std::size_t>(rows),
+                checked::mul_bytes(static_cast<std::size_t>(rows),
                                   static_cast<std::size_t>(cols / 2), "mxfp4 dense bytes");
             const std::size_t expect_s =
-                checked_mul_bytes(static_cast<std::size_t>(rows),
+                checked::mul_bytes(static_cast<std::size_t>(rows),
                                   static_cast<std::size_t>(cols / 32), "mxfp4 dense scales");
             SEPPIA_CHECK(ti->bytes == expect_w && scale_ti->bytes == expect_s,
                          "nemochonk::load: mxfp4 dense size mismatch for " + raw_name);
@@ -1026,7 +1029,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             bundle.read_bytes(ti->name, raw_w.data(), raw_w.size());
             bundle.read_bytes(scale_ti->name, raw_s.data(), raw_s.size());
             std::vector<std::byte> packed(
-                checked_mul_bytes(expect_s, std::size_t{17}, "mxfp4 dense packed"));
+                checked::mul_bytes(expect_s, std::size_t{17}, "mxfp4 dense packed"));
             weights::repack_mxfp4_even_odd_to_split_half(raw_w.data(), raw_s.data(), packed.data(), rows,
                                                 cols);
             if (!lora_hit && !reorder_gdp_updates) {
@@ -1035,8 +1038,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0,
                                       weights::QuantFormat::mxfp4};
             }
-            const std::size_t bf16_bytes = checked_mul_bytes(
-                checked_mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
+            const std::size_t bf16_bytes = checked::mul_bytes(
+                checked::mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
                                   "mxfp4 elems"),
                 sizeof(uint16_t), "mxfp4 bf16");
             const std::size_t packed_aligned = math::align_up(packed.size(), weights::k_align_bytes);
@@ -1108,7 +1111,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         std::vector<uint16_t> bf16_host;
         if (ti->storage == weights::Storage::fp8_e4m3 && scale_ti != nullptr) {
             const std::size_t elems =
-                checked_mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
+                checked::mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
                                   "fp8 dense elems");
             SEPPIA_CHECK(ti->bytes == elems,
                          "nemochonk::load: fp8 dense size mismatch for " + raw_name);
@@ -1234,7 +1237,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         SEPPIA_CHECK(emb_ti != nullptr, "nemochonk::load: missing token_embd.weight");
         if (cfg.profile.is_embed_host) {
             const std::size_t bf16_bytes =
-                checked_mul_bytes(static_cast<std::size_t>(m.vocab_size),
+                checked::mul_bytes(static_cast<std::size_t>(m.vocab_size),
                                   static_cast<std::size_t>(m.hidden) * sizeof(uint16_t),
                                   "host embed bf16");
             auto populate_host_bf16 = [&](void* dst_ptr) {
@@ -1371,8 +1374,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         resolve_moe_spill_slots(cfg.memory_plan, arch.schedule, m.experts, m.top_k);
     const bool spill_experts = spill_plan.is_spilled;
 
+    const bool has_moe_lora =
+        lora_stack_ptr != nullptr && lora::factor_layout(*lora_stack_ptr).has_moe_adapters;
     bool use_hybrid_spill =
         spill_experts && cfg.memory_plan.resolved_spill_mode == SpillMode::hybrid;
+    if (use_hybrid_spill && has_moe_lora) {
+        SEPPIA_CHECK(false, "nemochonk load: hybrid spilled MoE cannot run with active 3D MoE LoRA");
+    }
     bool has_st_exl3 = false;
     bool has_gguf_nvfp4 = false;
     if (use_hybrid_spill) {
@@ -2406,7 +2414,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         if (!mmap_advise_entries.empty() && is_gguf) {
             spill_host_owners.push_back(bundle_ptr);
         }
-        moe::SpillMoeConfig scfg{};
+        moe::SpillConfig scfg{};
         scfg.device_id = cfg.memory_plan.cards.empty() ? 0 : cfg.memory_plan.cards[0].device_id;
         scfg.max_decode_rows = moe::k_spill_max_decode_rows;
         scfg.use_l2_prefetch = true;
@@ -2418,7 +2426,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
         scfg.layers = std::move(spill_descs);
         scfg.host_owners = std::move(spill_host_owners);
-        w->spill_moe = moe::SpillMoe::create(scfg, cfg.facts, stream);
+        w->spill_moe = moe::Spill::create(scfg, cfg.facts, stream);
         w->moe_cache.bind_spill(*w->spill_moe);
         w->mtp_spill_index = mtp_spill_idx;
         w->mtp_spill_source_path = std::move(mtp_spill_source_path);

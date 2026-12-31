@@ -119,6 +119,9 @@ void TierIndex::compact_trailing_nodes() {
     for (int32_t i = 1; i < static_cast<int32_t>(nodes_.size()); ++i) {
         if (!nodes_[static_cast<std::size_t>(i)].is_alive) free_nodes_.push_back(i);
     }
+    if (nodes_.capacity() > nodes_.size() * 4u + 256u) {
+        nodes_.shrink_to_fit();
+    }
 }
 
 bool TierIndex::attach(std::span<const int32_t> prefix_tokens,
@@ -498,7 +501,7 @@ void KvState::restore_expert_cache(int mapped_pages) {
         return;
     }
     fence_park_reads();
-    if (runtime_.shrink_kv_pages(mapped_pages) != mapped_pages ||
+    if (runtime_.shrink_kv_pages(mapped_pages, true) != mapped_pages ||
         runtime_.batch_spec().mapped_kv_pages != mapped_pages) {
         throw std::logic_error("expert restoration changed the committed KV mapping");
     }

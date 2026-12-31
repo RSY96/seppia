@@ -140,31 +140,31 @@ class Reservation {
 
     template <class AcquireFn, class UndoFn>
     void commit(AcquireFn&& acquire, UndoFn&& undo) {
-        auto lock = lock_for_commit();
-        bool started = false;
+        [[maybe_unused]] auto lock = lock_for_commit();
         try {
             validate_commit();
-            started = true;
+        } catch (...) {
+            cancel_and_detach();
+            throw;
+        }
+        try {
             acquire();
         } catch (...) {
-            if (started) {
-                try {
-                    undo();
-                } catch (...) {
-                    poison_and_detach();
-                    throw;
-                }
+            try {
+                undo();
+            } catch (...) {
+                poison_and_detach();
+                throw;
             }
             cancel_and_detach();
             throw;
         }
         finish_commit();
-        (void)lock;
     }
 
     template <class ReleaseFn>
     void release(ReleaseFn&& release_fn) {
-        auto lock = lock_for_release();
+        [[maybe_unused]] auto lock = lock_for_release();
         try {
             validate_release();
             release_fn();
@@ -173,7 +173,6 @@ class Reservation {
             throw;
         }
         finish_release();
-        (void)lock;
     }
 
     template <class ReleaseFn>
@@ -274,13 +273,15 @@ std::size_t available_ram_above_floor(const Ledger* ledger, const os::HostMemInf
                                       std::size_t floor_bytes = 0) noexcept;
 
 struct DeviceObservationInput {
-    std::size_t reported_free_bytes = 0;
+    std::size_t cuda_free_bytes = 0;
+    std::optional<std::size_t> nvml_free_bytes{};
     std::size_t total_bytes = 0;
     std::size_t owned_bytes = 0;
     std::optional<std::size_t> nvml_process_usage_bytes{};
     std::optional<std::size_t> external_baseline_used_bytes{};
     std::size_t graph_pool_reserved_bytes = 0;
     std::size_t default_mempool_reserved_bytes = 0;
+    bool is_wddm = false;
     bool is_unified_memory = false;
     std::size_t host_total_ram_bytes = 0;
 };

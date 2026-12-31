@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -18,6 +19,7 @@
 namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_fp8_decode_strip_m = 16;
 inline constexpr int k_mx_mma_max_m = 63;
 inline constexpr int k_mxfp8_lt_min_m = 33;
 inline constexpr int k_mxfp8_lt_mid_min_m = 48;
@@ -42,6 +44,16 @@ using weights::s8tc_supports_format;
 using weights::s8tc_tile_bytes;
 using weights::swizzled_scale_128x4_bytes;
 using weights::k_s8tc_repack_chunk_rows;
+
+inline bool any_s8tc_dense(std::initializer_list<const weights::Dense*> ws) noexcept {
+    for (const weights::Dense* w : ws) {
+        if (w != nullptr && w->data != nullptr &&
+            w->layout == weights::DenseLayout::s8tc_16x32) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;
@@ -110,13 +122,15 @@ enum class DenseEpilogueKind : uint8_t { none = 0, add_residual = 1, squared_rel
 
 struct DenseEpilogue {
     DenseEpilogueKind kind = DenseEpilogueKind::none;
+    bool preserve_f32 = false;
     float act_clamp = 0.0f;
 };
 static_assert(std::is_trivially_copyable_v<DenseEpilogue>);
+static_assert(sizeof(DenseEpilogue) == 8);
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-          Q8WorkspaceView q8_ws = {});
+          Q8WorkspaceView q8_ws = {}, DenseEpilogue epi = {});
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
@@ -239,6 +253,27 @@ inline Q8Scratch bind_q8_1_scratch(void* base, std::size_t bytes, int m, int col
 constexpr bool is_native_format(weights::QuantFormat fmt) noexcept {
     return fmt == weights::QuantFormat::bf16 || fmt == weights::QuantFormat::fp8 ||
            fmt == weights::QuantFormat::int8;
+}
+
+constexpr bool is_mx_decode_format(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32 ||
+           fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4 ||
+           fmt == weights::QuantFormat::bf16;
+}
+
+constexpr bool is_block_gemm_120a_format(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32 ||
+           fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4;
+}
+
+inline bool can_fast_mx_weight(const weights::Dense& w) noexcept {
+    if (w.format == weights::QuantFormat::bf16 || (w.cols % 256) != 0) return false;
+    const std::uintptr_t scale_mask =
+        (w.format == weights::QuantFormat::fp8_block || w.format == weights::QuantFormat::nvfp4)
+            ? 3u
+            : 1u;
+    return math::is_aligned_16(w.data) &&
+           (reinterpret_cast<std::uintptr_t>(w.scales) & scale_mask) == 0u;
 }
 
 constexpr bool q8_1_needs_sum(weights::QuantFormat fmt) noexcept {

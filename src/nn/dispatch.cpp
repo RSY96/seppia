@@ -1,5 +1,7 @@
 #include "nn/dispatch.h"
 
+#include "core/math.h"
+#include "kernels/common/slot_input.h"
 #include "kernels/dense/dense.h"
 
 #include <algorithm>
@@ -17,28 +19,15 @@ constexpr int k_fmt_nvfp4 = 0;
 constexpr int k_fmt_mxfp8 = 1;
 constexpr int k_fmt_fp8_block = 3;
 
+using kernels::dense::can_fast_mx_weight;
+using kernels::dense::is_block_gemm_120a_format;
+using kernels::dense::is_mx_decode_format;
+using kernels::dense::is_native_format;
+using kernels::moe::fast_smem_fits;
+using math::is_aligned_16;
+
 constexpr bool is_exl3_dense_bits(uint8_t bits) noexcept {
     return bits == 1 || bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8;
-}
-
-constexpr bool is_mx_decode_format(weights::QuantFormat fmt) noexcept {
-    return fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32 ||
-           fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4 ||
-           fmt == weights::QuantFormat::bf16;
-}
-
-constexpr bool is_block_gemm_120a_format(weights::QuantFormat fmt) noexcept {
-    return fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32 ||
-           fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4;
-}
-
-inline bool is_aligned_16(const void* p) noexcept {
-    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
-}
-
-constexpr bool is_native_format(weights::QuantFormat fmt) noexcept {
-    return fmt == weights::QuantFormat::bf16 || fmt == weights::QuantFormat::fp8 ||
-           fmt == weights::QuantFormat::int8;
 }
 
 bool exl3_supports_gemv_cpu(const weights::Dense& w, int rows) noexcept {
@@ -103,16 +92,6 @@ bool supports_small_gemm_q8_cpu(const weights::Dense& w, int m) noexcept {
            weights::s8tc_supports_format(w.format);
 }
 
-bool can_fast_mx_weight(const weights::Dense& w) noexcept {
-    if (w.format == weights::QuantFormat::bf16 || (w.cols % 256) != 0) return false;
-    const std::uintptr_t scale_mask =
-        (w.format == weights::QuantFormat::fp8_block || w.format == weights::QuantFormat::nvfp4)
-            ? 3u
-            : 1u;
-    return is_aligned_16(w.data) &&
-           (reinterpret_cast<std::uintptr_t>(w.scales) & scale_mask) == 0u;
-}
-
 bool can_native_fp8(const weights::Dense& w, int step, const gpu::Facts& facts) noexcept {
     return facts.has_fp8 && w.format == weights::QuantFormat::fp8 &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
@@ -136,12 +115,6 @@ bool can_nvfp4_lt(const weights::Dense& w, int step, const gpu::Facts& facts,
            (w.cols % 32) == 0 && (w.data == nullptr || w.scales != nullptr) &&
            (w.data == nullptr || is_aligned_16(w.data)) &&
            (w.swizzled_scales == nullptr || is_aligned_16(w.swizzled_scales));
-}
-
-constexpr bool fast_smem_fits(const kernels::moe::LaunchConfig& policy, int smem_bytes) noexcept {
-    const int limit_bytes =
-        policy.smem_block_optin_bytes > 0 ? policy.smem_block_optin_bytes : 101376;
-    return smem_bytes <= limit_bytes;
 }
 
 constexpr int wgemm_fp8_smem_bytes(int fmt, int k, int tm, bool is_up) noexcept {
@@ -334,6 +307,47 @@ LinearPath pick_linear_path(const LinearDispatchArgs& a) noexcept {
         return LinearPath::w8a8;
     }
     return LinearPath::bf16_dequant;
+}
+
+LinearStepPlan pick_linear_step(const LinearDispatchArgs& a, int max_chunk_rows) noexcept {
+    const bool has_prefill_act = (a.prefill_act != nullptr && a.prefill_act->valid());
+    int step = has_prefill_act
+                   ? a.rows
+                   : ((max_chunk_rows > 0 && max_chunk_rows < a.rows) ? max_chunk_rows : a.rows);
+    LinearDispatchArgs step_args = a;
+    step_args.rows = step;
+    step_args.prefill_act = has_prefill_act ? a.prefill_act : nullptr;
+    LinearPath path = pick_linear_path(step_args);
+    const int mx_strip_m =
+        (a.w.format == weights::QuantFormat::bf16)
+            ? kernels::dense::k_max_decode_m
+            : ((a.w.format == weights::QuantFormat::fp8)
+                   ? kernels::dense::k_fp8_decode_strip_m
+                   : ((a.w.format == weights::QuantFormat::nvfp4)
+                          ? kernels::dense::k_mx_mma_max_m
+                          : ((a.w.format == weights::QuantFormat::mxfp8 ||
+                              a.w.format == weights::QuantFormat::mxfp8_block32 ||
+                              a.w.format == weights::QuantFormat::fp8_block)
+                                 ? kernels::dense::k_max_batch_decode_m
+                                 : 0)));
+    const bool keep_block_scaled =
+        (a.w.format == weights::QuantFormat::nvfp4 &&
+         (path == LinearPath::nvfp4_lt || path == LinearPath::block_gemm_120a)) ||
+        path == LinearPath::bf16_row1;
+    if (a.prefer_a16_decode && (!has_prefill_act || a.prefill_act->has_bf16_source) &&
+        mx_strip_m > 0 && a.w.layout == weights::DenseLayout::row_major &&
+        step > mx_strip_m && a.rows <= kernels::k_max_spec_verify_rows && !keep_block_scaled) {
+        LinearDispatchArgs chunk_args = step_args;
+        chunk_args.rows = mx_strip_m;
+        chunk_args.prefill_act = nullptr;
+        const LinearPath chunk_path = pick_linear_path(chunk_args);
+        if (chunk_path == LinearPath::mx_mma || chunk_path == LinearPath::fp8_a16 ||
+            (a.w.format == weights::QuantFormat::bf16 && chunk_path == LinearPath::gemv)) {
+            step = mx_strip_m;
+            path = chunk_path;
+        }
+    }
+    return LinearStepPlan{path, step};
 }
 
 HeadPath pick_head_path(const HeadDispatchArgs& a) noexcept {
@@ -548,7 +562,7 @@ weights::ActMode preferred_quant_act_kind(const weights::Dense& w, int rows,
 
 bool supports_fused_quant_act(const weights::Dense& w, int rows, weights::ActMode kind,
                               const gpu::Facts& facts, const gpu::Paths& paths,
-                              bool allow_block_scaled_lt) noexcept {
+                              bool allow_block_scaled_lt, bool prefer_a16_decode) noexcept {
     if (rows <= 0 || w.rows <= 0 || w.cols <= 0 || w.data == nullptr ||
         kind == weights::ActMode::none) {
         return false;
@@ -559,7 +573,8 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, weights::ActMod
                                               .facts = facts,
                                               .paths = paths,
                                               .prefill_act = &probe,
-                                              .allow_block_scaled_lt = allow_block_scaled_lt});
+                                              .allow_block_scaled_lt = allow_block_scaled_lt,
+                                              .prefer_a16_decode = prefer_a16_decode});
     switch (kind) {
         case weights::ActMode::mxfp8:
             return path == LinearPath::mxfp8_lt && rows >= kernels::dense::k_mxfp8_lt_min_m;

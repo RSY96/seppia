@@ -16,6 +16,7 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
+#include "models/common/prefill_stage.h"
 #include "models/common/reclaim.h"
 #include "models/qwen4/kernels.h"
 #include "nn/dispatch.h"
@@ -38,18 +39,8 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-bool any_fp8_decode_chunked(bool is_prefill, int rows,
-                            std::initializer_list<const weights::Dense*> ws) noexcept {
-    if (is_prefill || rows <= seppia::kernels::dense::k_fp8_a16_max_m || rows > k_max_step_rows) {
-        return false;
-    }
-    for (const weights::Dense* w : ws) {
-        if (w != nullptr && w->data != nullptr && w->format == weights::QuantFormat::fp8) {
-            return true;
-        }
-    }
-    return false;
-}
+static_assert(seppia::kernels::dense::k_fp8_decode_strip_m ==
+              kernels::k_hc_norm_down_max_tokens);
 
 weights::ActMode gdn_out_fused_quant_kind(const weights::Dense& w, int tokens,
                                           const gpu::Facts& facts,
@@ -100,12 +91,16 @@ seppia::kernels::dense::MxMmaWorkspace alloc_mx_mma_ws(nn::Ctx& c, int rows, int
 }
 
 bool hc_uses_norm_down_fp8(const HcWeights& hc, int tokens, int hidden, int hc_lowrank,
-                           bool has_inject) noexcept {
+                           bool has_inject, bool is_prefill = false) noexcept {
+    const int eff_m =
+        (!is_prefill && tokens > 0 && tokens <= k_max_step_rows)
+            ? std::min(tokens, kernels::k_hc_norm_down_max_tokens)
+            : tokens;
     const weights::Dense& down_w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
     const weights::Dense* sep_inj =
         (has_inject && !hc.has_merged_down_inject() && hc.inject.data != nullptr) ? &hc.inject
                                                                                   : nullptr;
-    return kernels::supports_hc_norm_down_fp8(tokens, hidden, hc_lowrank, down_w, sep_inj);
+    return kernels::supports_hc_norm_down_fp8(eff_m, hidden, hc_lowrank, down_w, sep_inj);
 }
 
 bool uses_direct_dense_path(const weights::Dense& w, int tokens, const gpu::Facts& facts,
@@ -531,7 +526,7 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
     std::copy_n(st.qsa_k_tail, n_full, append_args.k_raw_tail_base);
     seppia::kernels::attn::qsa_index_append_slots(append_args, stream);
 
-    static_assert(nn::k_max_spec_verify_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+    static_assert(nn::k_max_spec_verify_rows <= kv::k_seal_max_commit_rows);
     spec::commit_gqa_batch(st.kv.gqa_commit_target(st.seal_kv_stash, gqa_shape_of(model)),
                            slots_dev, accepted_dev, slot_commits_dev, capture_slots,
                            slot_commits_dev != nullptr, st.slots.dev_block_tables,
@@ -571,12 +566,7 @@ seppia::kernels::gdn::DeferredConvBufs make_gdn_deferred_banks(const State& st, 
 void upload_slot_ple_prev(State& st, const Weights& w, int slot_id, Stream stream) {
     const auto src = slot_ple_prev_span(st, w, slot_id);
     if (src.empty() || st.step_in_dev == nullptr) return;
-    const int ring = st.ple_prev_ring_slot;
-    st.ple_prev_ring_slot = (ring + 1) & 63;
-    int32_t* host_prev = row_ptr(st.host_ple_prev_ring, ring, k_max_ple_ngram);
-    std::copy_n(src.data(), src.size(), host_prev);
-    CUDA_CHECK(cudaMemcpyAsync(st.step_in_dev->ple_prev, host_prev, src.size() * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream));
+    st.ple_prev_ring.upload(st.step_in_dev->ple_prev, src, stream);
 }
 
 void reset_slot_prefill_state(State& st, int slot_id, int start_pos) noexcept {
@@ -660,7 +650,7 @@ seppia::kernels::attn::GqaDecodePaged make_gqa_decode_paged(
         .slot_trees = slot_trees,
         .bucket_slots = bucket_slots,
         .max_rows = tokens,
-        .max_slot_m = tokens,
+        .max_slot_m = 0,
         .selected_blocks = sel_blocks,
         .top_blocks = sel_blocks != nullptr ? d.top_blocks : 0,
         .compress_ratio = d.idx_ratio,
@@ -1087,10 +1077,28 @@ void Model::run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
                                            c.q8_ws);
         return;
     }
-    const bool chunk_fp8_a16 = should_chunk_fp8_decode_a16(
-        is_prefill, w.format == weights::QuantFormat::fp8, x.rows, seppia::kernels::dense::k_fp8_a16_max_m);
-    make_linear(w, chunk_fp8_a16 ? seppia::kernels::dense::k_fp8_a16_max_m : 0, !is_prefill)
-        .forward(c, x, out, chunk_fp8_a16 ? nullptr : prefill_act);
+    constexpr int k_q8_strip_m = seppia::kernels::dense::k_max_batch_decode_m;
+    if (!is_prefill && x.rows > k_q8_strip_m &&
+        seppia::kernels::dense::can_prepare_q8_1(w, k_q8_strip_m)) {
+        if (c.is_measuring()) return;
+        const bool needs_sum = seppia::kernels::dense::q8_1_needs_sum(w.format);
+        for (int r0 = 0; r0 < x.rows; r0 += k_q8_strip_m) {
+            const int cm = std::min(k_q8_strip_m, x.rows - r0);
+            const __nv_bfloat16* const x_strip =
+                x.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(w.cols);
+            __nv_bfloat16* const y_strip =
+                out.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(w.rows);
+            seppia::kernels::dense::prepare_q8_1(x_strip, cm, w.cols, needs_sum, c.q8_ws, c.stream,
+                                                 q8_slot);
+            seppia::kernels::dense::gemv_bf16_prepared(x_strip, cm, w.cols, w, y_strip, cfg_.facts,
+                                                       cfg_.profile.precision.paths, c.stream,
+                                                       q8_slot, c.q8_ws);
+        }
+        return;
+    }
+    const int decode_chunk = decode_linear_chunk_rows(is_prefill, w.format, x.rows);
+    make_linear(w, decode_chunk, !is_prefill)
+        .forward(c, x, out, decode_chunk > 0 ? nullptr : prefill_act);
 }
 
 nn::Tensor<__nv_bfloat16> Model::run_linear_bf16_prepared(
@@ -1292,12 +1300,37 @@ void Model::emit_attn_out(nn::Ctx& c, const weights::Dense& w,
                                  const kernels::HcWriteSpec* hc_write,
                                  const nn::QuantAct* prefill_act, bool is_prefill) const {
     if (hc_write != nullptr) {
+        const int strip_m = std::min(in.rows, k_fp8_decode_strip_m);
         auto ws_sc = c.scope();
         const seppia::kernels::dense::Fp8A16Workspace fws =
-            alloc_fp8_a16_ws(c, w.rows, w.cols, in.rows, cfg_.facts);
+            alloc_fp8_a16_ws(c, w.rows, w.cols, strip_m, cfg_.facts);
         if (!c.is_measuring()) {
-            kernels::hc_write_fp8(in.data, in.rows, w, *hc_write, fws, cfg_.facts,
-                                     cfg_.profile.precision.paths, c.stream);
+            const std::size_t state_stride =
+                static_cast<std::size_t>(k_hc_count) * static_cast<std::size_t>(w.rows);
+            for (int r0 = 0; r0 < in.rows; r0 += k_fp8_decode_strip_m) {
+                const int cm = std::min(k_fp8_decode_strip_m, in.rows - r0);
+                kernels::HcWriteSpec slice = *hc_write;
+                slice.hc_state =
+                    hc_write->hc_state_is_f32
+                        ? static_cast<void*>(static_cast<float*>(hc_write->hc_state) +
+                                             static_cast<std::size_t>(r0) * state_stride)
+                        : static_cast<void*>(static_cast<uint16_t*>(hc_write->hc_state) +
+                                             static_cast<std::size_t>(r0) * state_stride);
+                slice.inject_w = hc_write->inject_w + static_cast<std::size_t>(r0) * k_hc_count;
+                if (hc_write->shared_out != nullptr) {
+                    slice.shared_out =
+                        hc_write->shared_out + static_cast<std::size_t>(r0) * w.rows;
+                    slice.shared_gate_logit =
+                        hc_write->shared_gate_is_f32
+                            ? static_cast<const void*>(
+                                  static_cast<const float*>(hc_write->shared_gate_logit) + r0)
+                            : static_cast<const void*>(
+                                  static_cast<const uint16_t*>(hc_write->shared_gate_logit) + r0);
+                }
+                kernels::hc_write_fp8(
+                    in.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(w.cols), cm,
+                    w, slice, fws, cfg_.facts, cfg_.profile.precision.paths, c.stream);
+            }
         }
         return;
     }
@@ -1474,7 +1507,9 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                 make_linear(plan.down_w, 0, false).forward(c, {nullptr, tokens, hc_dim}, raw_lo, &qa);
             } else {
                 const nn::Tensor<const __nv_bfloat16> xn_view{hc_cache->xn_bf16, tokens, hc_dim};
-                make_linear(plan.down_w, 0, false).forward(c, xn_view, raw_lo);
+                const int down_chunk =
+                    decode_linear_chunk_rows(is_prefill, plan.down_w.format, tokens);
+                make_linear(plan.down_w, down_chunk, false).forward(c, xn_view, raw_lo);
             }
 
             const bool merged_tail =
@@ -1482,7 +1517,9 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
             nn::Tensor<__nv_bfloat16> raw_inj{};
             if (plan.sep_inject_linear) {
                 const nn::Tensor<const __nv_bfloat16> xn_view{hc_cache->xn_bf16, tokens, hc_dim};
-                raw_inj = make_linear(hc.inject, 0, false)(c, xn_view);
+                const int inj_chunk =
+                    decode_linear_chunk_rows(is_prefill, hc.inject.format, tokens);
+                raw_inj = make_linear(hc.inject, inj_chunk, false)(c, xn_view);
             }
             const HcUpPrefillMode up_mode =
                 hc_up_prefill_mode(hc.up, tokens, hidden, hc_count, hc_lowrank, cfg_.facts,
@@ -1560,19 +1597,94 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
     nn::Tensor<__nv_bfloat16> lo{nullptr, tokens, hc_lowrank};
 
     if (pre_normed.rows == 0 &&
-        hc_uses_norm_down_fp8(hc, tokens, hidden, hc_lowrank, want_inject)) {
+        hc_uses_norm_down_fp8(hc, tokens, hidden, hc_lowrank, want_inject, is_prefill)) {
         auto xn_buf = c.alloc<__nv_bfloat16>(tokens, hc_dim);
         lo = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);
+        const int strip_m = std::min(tokens, kernels::k_hc_norm_down_max_tokens);
         auto ws_sc = c.scope();
-        const auto fws = alloc_fp8_a16_ws(c, down_w.rows, down_w.cols, tokens, cfg_.facts);
+        const auto fws = alloc_fp8_a16_ws(c, down_w.rows, down_w.cols, strip_m, cfg_.facts);
         if (!c.is_measuring()) {
-            kernels::hc_norm_down_fp8(hc_state.data, tokens, hidden, hc_lowrank, hc.norm, down_w,
-                                         sep_inj, model_.rms_norm_eps, xn_buf.data, lo.data,
-                                         inject_out, fws, cfg_.facts, cfg_.profile.precision.paths,
-                                         c.stream, c.q8_ws);
+            for (int r0 = 0; r0 < tokens; r0 += kernels::k_hc_norm_down_max_tokens) {
+                const int cm = std::min(kernels::k_hc_norm_down_max_tokens, tokens - r0);
+                kernels::hc_norm_down_fp8(
+                    hc_state.data + static_cast<std::size_t>(r0) * hc_dim, cm, hidden, hc_lowrank,
+                    hc.norm, down_w, sep_inj, model_.rms_norm_eps,
+                    xn_buf.data + static_cast<std::size_t>(r0) * hc_dim,
+                    lo.data + static_cast<std::size_t>(r0) * hc_lowrank,
+                    inject_out != nullptr
+                        ? (inject_out + static_cast<std::size_t>(r0) * hc_count)
+                        : nullptr,
+                    fws, cfg_.facts, cfg_.profile.precision.paths, c.stream, c.q8_ws);
+            }
         }
         xn = xn_buf;
     } else {
+        const int hc_decode_strip = seppia::kernels::dense::k_max_batch_decode_m;
+        const bool strip_decode_hc =
+            !is_prefill && tokens > hc_decode_strip && merged_or_no_inj &&
+            seppia::kernels::dense::can_gemv_silu_q8(down_w, hc_decode_strip, hc_lowrank,
+                                                     tail_rows) &&
+            seppia::kernels::dense::can_gemv_gated_mix(hc.up, hc_decode_strip, hc_count, hidden);
+        if (strip_decode_hc) {
+            const bool want_strip_lo_q8 =
+                seppia::kernels::dense::can_prepare_q8_1(hc.up, hc_decode_strip);
+            const bool emit_lo_q8 =
+                want_strip_lo_q8 && !seppia::kernels::dense::is_native_format(down_w.format) &&
+                down_w.format != weights::QuantFormat::fp8;
+            auto strip_xn = c.alloc<__nv_bfloat16>(hc_decode_strip, hc_dim);
+            auto strip_lo =
+                emit_lo_q8 ? nn::Tensor<__nv_bfloat16>{}
+                           : c.alloc<__nv_bfloat16>(hc_decode_strip, hc_lowrank);
+            if (!c.is_measuring()) {
+                const seppia::kernels::dense::SiluQ8Spec silu_spec{
+                    .silu_rows = hc_lowrank,
+                    .tail_rows = tail_rows,
+                    .pre_scale = 1.0f / static_cast<float>(hc_count),
+                    .tail_scale = 2.0f,
+                    .q8_in_slot = 0,
+                    .q8_out_slot = 1};
+                for (int r0 = 0; r0 < tokens; r0 += hc_decode_strip) {
+                    const int cm = std::min(hc_decode_strip, tokens - r0);
+                    const __nv_bfloat16* const state_strip =
+                        hc_state.data +
+                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hc_dim);
+                    __nv_bfloat16* const mixed_strip =
+                        mixed.data +
+                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden);
+                    float* const tail_strip =
+                        tail_rows > 0 ? (inject_out + static_cast<std::size_t>(r0) *
+                                                          static_cast<std::size_t>(hc_count))
+                                      : nullptr;
+                    uint16_t* const tap_strip =
+                        tap_ptr != nullptr
+                            ? (tap_ptr + static_cast<std::size_t>(r0) *
+                                             static_cast<std::size_t>(tap_row_elems))
+                            : nullptr;
+                    const auto q8_xn_buf = q8_scratch_if(c, hc_down_is_dp4a(hc, cm), 0);
+                    const bool q8_xn_chunk = kernels::grouped_rms_norm_bf16(
+                        state_strip, hc.norm, strip_xn.data, cm, hc_count, hidden,
+                        model_.rms_norm_eps, c.stream, q8_xn_buf.qs, q8_xn_buf.ds);
+                    seppia::kernels::dense::gemv_silu_q8(
+                        strip_xn.data, cm, hc_dim, down_w, silu_spec, q8_xn_chunk,
+                        emit_lo_q8 ? nullptr : strip_lo.data, tail_strip, cfg_.facts,
+                        cfg_.profile.precision.paths, c.stream, c.q8_ws);
+                    seppia::kernels::dense::gemv_gated_mix(
+                        emit_lo_q8 ? nullptr : strip_lo.data, strip_xn.data, cm, hc_lowrank, hc.up,
+                        {.groups = hc_count,
+                         .group_dim = hidden,
+                         .q8_in_slot = 1,
+                         .q8_out_slot = 0,
+                         .emit_q8 = false,
+                         .tap_out = tap_strip,
+                         .tap_row_elems = tap_row_elems,
+                         .tap_col_offset = tap_col_off},
+                        emit_lo_q8, mixed_strip, cfg_.facts, cfg_.profile.precision.paths, c.stream,
+                        c.q8_ws);
+                }
+            }
+            return mixed;
+        }
+
         if (pre_normed.rows == 0) {
             auto xn_buf = c.alloc<__nv_bfloat16>(tokens, hc_dim);
             if (!c.is_measuring()) {
@@ -1583,7 +1695,7 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
             }
             xn = xn_buf;
         }
-        if (cfg_.facts.cc_major >= 8 && merged_or_no_inj &&
+        if (is_prefill && cfg_.facts.cc_major >= 8 && merged_or_no_inj &&
             seppia::kernels::dense::supports_small_gemm_gated_mix(down_w, hc.up, tokens, hc_lowrank,
                                                           tail_rows, hc_count, hidden)) {
             const bool emit_mix_q8 = emit_x_q8 && tokens <= seppia::kernels::dense::k_max_batch_decode_m;
@@ -1602,9 +1714,13 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
         }
 
         const bool want_lo_q8 = seppia::kernels::dense::can_prepare_q8_1(hc.up, tokens);
-        const bool use_fp8_silu_down = merged_or_no_inj &&
-                                       (hc_lowrank + tail_rows) == down_w.rows &&
-                                       seppia::kernels::dense::supports_fp8_a16(down_w, tokens);
+        const int silu_fp8_m =
+            (!is_prefill && tokens <= k_max_step_rows) ? std::min(tokens, k_fp8_decode_strip_m)
+                                                       : tokens;
+        const bool use_fp8_silu_down =
+            merged_or_no_inj && (hc_lowrank + tail_rows) == down_w.rows &&
+            (!is_prefill || tokens <= k_fp8_decode_strip_m) &&
+            seppia::kernels::dense::supports_fp8_a16(down_w, silu_fp8_m);
         const bool use_fused_down =
             !use_fp8_silu_down && merged_or_no_inj &&
             (want_lo_q8 || seppia::kernels::dense::is_native_format(down_w.format)) &&
@@ -1620,11 +1736,19 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
             if (use_fp8_silu_down) {
                 lo = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);
                 auto ws_sc = c.scope();
-                const auto fws = alloc_fp8_a16_ws(c, down_w.rows, down_w.cols, tokens, cfg_.facts);
+                const auto fws =
+                    alloc_fp8_a16_ws(c, down_w.rows, down_w.cols, silu_fp8_m, cfg_.facts);
                 if (!c.is_measuring()) {
-                    seppia::kernels::dense::fp8_a16_silu_tail(xn.data, tokens, down_w, spec, lo.data,
-                                                      tail_dst, fws, cfg_.facts,
-                                                      cfg_.profile.precision.paths, c.stream);
+                    for (int r0 = 0; r0 < tokens; r0 += k_fp8_decode_strip_m) {
+                        const int cm = std::min(k_fp8_decode_strip_m, tokens - r0);
+                        seppia::kernels::dense::fp8_a16_silu_tail(
+                            xn.data + static_cast<std::size_t>(r0) * hc_dim, cm, down_w, spec,
+                            lo.data + static_cast<std::size_t>(r0) * hc_lowrank,
+                            tail_dst != nullptr
+                                ? (tail_dst + static_cast<std::size_t>(r0) * tail_rows)
+                                : nullptr,
+                            fws, cfg_.facts, cfg_.profile.precision.paths, c.stream);
+                    }
                 }
             } else {
                 const bool emit_lo_q8 =
@@ -1647,8 +1771,7 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                 q8_xn = nn::prepare_shared_q8(c, xn, {&hc.down, &hc.inject});
             }
             const nn::QuantAct qx_hc =
-                (!merged_down && has_sep &&
-                 !any_fp8_decode_chunked(is_prefill, tokens, {&hc.down, &hc.inject}))
+                (is_prefill && !merged_down && has_sep)
                     ? nn::prepare_quant_act(c, xn, {&hc.down, &hc.inject}, cfg_.facts,
                                             cfg_.profile.precision.paths)
                     : nn::QuantAct{};
@@ -1664,16 +1787,31 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
         }
     }
 
+    const int hc_mix_fp8_m =
+        (!is_prefill && tokens <= k_max_step_rows) ? std::min(tokens, k_fp8_decode_strip_m)
+                                                   : tokens;
     const bool use_hc_mix_fp8 = (hc_count == k_hc_count) && (hc.up.rows == hc_dim) &&
                                 (hc.up.row_map == nullptr) &&
-                                seppia::kernels::dense::supports_fp8_a16(hc.up, tokens);
+                                (!is_prefill || tokens <= k_fp8_decode_strip_m) &&
+                                seppia::kernels::dense::supports_fp8_a16(hc.up, hc_mix_fp8_m);
     if (use_hc_mix_fp8) {
         auto ws_sc = c.scope();
-        const auto fws = alloc_fp8_a16_ws(c, hc.up.rows, hc.up.cols, tokens, cfg_.facts);
+        const auto fws = alloc_fp8_a16_ws(c, hc.up.rows, hc.up.cols, hc_mix_fp8_m, cfg_.facts);
         if (!c.is_measuring()) {
-            kernels::hc_mix_fp8(lo.data, xn.data, tokens, hc.up, mixed.data, fws, cfg_.facts,
-                                   cfg_.profile.precision.paths, c.stream, taps, num_taps,
-                                   tap_slot);
+            const int group_dim = hc.up.rows / k_hc_count;
+            for (int r0 = 0; r0 < tokens; r0 += k_fp8_decode_strip_m) {
+                const int cm = std::min(k_fp8_decode_strip_m, tokens - r0);
+                uint16_t* tap_slice =
+                    (taps != nullptr && num_taps > 0 && tap_slot >= 0 && tap_slot < num_taps)
+                        ? (taps + static_cast<std::size_t>(r0) *
+                                      static_cast<std::size_t>(num_taps) * group_dim)
+                        : nullptr;
+                kernels::hc_mix_fp8(
+                    lo.data + static_cast<std::size_t>(r0) * hc.up.cols,
+                    xn.data + static_cast<std::size_t>(r0) * k_hc_count * group_dim, cm, hc.up,
+                    mixed.data + static_cast<std::size_t>(r0) * group_dim, fws, cfg_.facts,
+                    cfg_.profile.precision.paths, c.stream, tap_slice, num_taps, tap_slot);
+            }
         }
     } else if (can_fused_up) {
         if (!c.is_measuring()) {
@@ -1766,10 +1904,10 @@ void Model::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
 
     const bool q8_ple = nn::prepare_shared_q8(c, ple_emb, {&lw.ple.key, &lw.ple.value});
     const nn::QuantAct qx_ple =
-        any_fp8_decode_chunked(is_prefill, tokens, {&lw.ple.key, &lw.ple.value})
-            ? nn::QuantAct{}
-            : nn::prepare_quant_act(c, ple_emb, {&lw.ple.key, &lw.ple.value}, cfg_.facts,
-                                    cfg_.profile.precision.paths);
+        is_prefill
+            ? nn::prepare_quant_act(c, ple_emb, {&lw.ple.key, &lw.ple.value}, cfg_.facts,
+                                    cfg_.profile.precision.paths)
+            : nn::QuantAct{};
     auto key = run_linear_bf16_prepared(c, lw.ple.key, ple_emb, q8_ple, &qx_ple, 0, is_prefill);
     auto val = run_linear_bf16_prepared(c, lw.ple.value, ple_emb, q8_ple, &qx_ple, 0, is_prefill);
     auto query = c.alloc<__nv_bfloat16>(tokens, hc_dim);
@@ -1844,14 +1982,14 @@ nn::Tensor<__nv_bfloat16> Model::run_gdn_layer(
                          (merged_qkvz_ba || merged_ba) ? nullptr : &lw.gdn.a};
     const bool q8_x = x_q8_ready || nn::prepare_shared_q8(c, x, gdn_ws);
     const nn::QuantAct qx_gdn =
-        (is_prefill ||
-         (tokens > seppia::kernels::dense::k_max_decode_m &&
-          !any_fp8_decode_chunked(is_prefill, tokens, gdn_ws)))
+        is_prefill
             ? nn::prepare_quant_act(c, x, gdn_ws, cfg_.facts, cfg_.profile.precision.paths)
             : nn::QuantAct{};
 
-    const bool qkvz_is_fp8_a16 = seppia::kernels::dense::supports_fp8_a16(lw.gdn.qkv_z, tokens);
-    const bool ba_is_fp8_a16 = seppia::kernels::dense::supports_fp8_a16(lw.gdn.ba, tokens);
+    const bool qkvz_is_fp8_a16 =
+        tokens <= k_fp8_decode_strip_m && seppia::kernels::dense::supports_fp8_a16(lw.gdn.qkv_z, tokens);
+    const bool ba_is_fp8_a16 =
+        tokens <= k_fp8_decode_strip_m && seppia::kernels::dense::supports_fp8_a16(lw.gdn.ba, tokens);
     const bool qkvz_is_mx = seppia::kernels::dense::supports_mx_mma(lw.gdn.qkv_z, tokens, cfg_.facts,
                                                             cfg_.profile.precision.paths);
     const bool ba_is_mx = seppia::kernels::dense::supports_mx_mma(lw.gdn.ba, tokens, cfg_.facts,
@@ -1862,6 +2000,8 @@ nn::Tensor<__nv_bfloat16> Model::run_gdn_layer(
         (seppia::kernels::dense::is_native_format(lw.gdn.qkv_z.format) || q8_x) &&
         (seppia::kernels::dense::is_native_format(lw.gdn.ba.format) || q8_x) &&
         is_par_dense_fmt(lw.gdn.qkv_z.format) && is_par_dense_fmt(lw.gdn.ba.format) &&
+        !(lw.gdn.qkv_z.format == weights::QuantFormat::fp8 && tokens > k_fp8_decode_strip_m) &&
+        !(lw.gdn.ba.format == weights::QuantFormat::fp8 && tokens > k_fp8_decode_strip_m) &&
         dense_has_fast_decode(lw.gdn.qkv_z, tokens, cfg_.facts, cfg_.profile.precision.paths) &&
         dense_has_fast_decode(lw.gdn.ba, tokens, cfg_.facts, cfg_.profile.precision.paths) &&
         (qkvz_is_fp8_a16 || qkvz_is_mx ||
@@ -2218,9 +2358,7 @@ nn::Tensor<__nv_bfloat16> Model::run_qsa_layer(
                          run_merged_idx_qk ? nullptr : &idx_k_w};
     const bool q8_x = x_q8_ready || nn::prepare_shared_q8(c, x, qsa_ws);
     const nn::QuantAct qx_qsa =
-        (is_prefill ||
-         (tokens > seppia::kernels::dense::k_max_decode_m &&
-          !any_fp8_decode_chunked(is_prefill, tokens, qsa_ws)))
+        is_prefill
             ? nn::prepare_quant_act(c, x, qsa_ws, cfg_.facts, cfg_.profile.precision.paths)
             : nn::QuantAct{};
 
@@ -2229,9 +2367,12 @@ nn::Tensor<__nv_bfloat16> Model::run_qsa_layer(
     const bool stash_k_idx = (deferred != nullptr && deferred->qsa_k_idx != nullptr);
     const int qsa_eff_sms = cfg_.facts.sms > 0 ? cfg_.facts.sms : 128;
     const auto is_par_idx_w = [&](const weights::Dense& w) noexcept {
+        const int fp8_chk_m =
+            (!is_prefill && tokens <= k_max_step_rows) ? std::min(tokens, k_fp8_decode_strip_m)
+                                                       : tokens;
         const bool w_no_splitk =
             (w.format == weights::QuantFormat::fp8)
-                ? fp8_no_splitk(w, tokens, cfg_.facts)
+                ? fp8_no_splitk(w, fp8_chk_m, cfg_.facts)
                 : (seppia::kernels::dense::supports_mx_mma(w, tokens, cfg_.facts,
                                                    cfg_.profile.precision.paths)
                        ? mx_no_splitk(w, tokens, cfg_.facts, cfg_.profile.precision.paths)
@@ -2240,9 +2381,12 @@ nn::Tensor<__nv_bfloat16> Model::run_qsa_layer(
                w_no_splitk &&
                dense_has_fast_decode(w, tokens, cfg_.facts, cfg_.profile.precision.paths);
     };
+    const int qkv_fp8_chk_m =
+        (!is_prefill && tokens <= k_max_step_rows) ? std::min(tokens, k_fp8_decode_strip_m)
+                                                   : tokens;
     const bool qkv_no_splitk =
         (lw.qsa.qkv.format == weights::QuantFormat::fp8)
-            ? fp8_no_splitk(lw.qsa.qkv, tokens, cfg_.facts)
+            ? fp8_no_splitk(lw.qsa.qkv, qkv_fp8_chk_m, cfg_.facts)
             : (seppia::kernels::dense::supports_mx_mma(lw.qsa.qkv, tokens, cfg_.facts,
                                                cfg_.profile.precision.paths)
                    ? mx_no_splitk(lw.qsa.qkv, tokens, cfg_.facts, cfg_.profile.precision.paths)
@@ -2494,19 +2638,22 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         state_->active_spill_prefill->is_staged();
     const int decode_limit = seppia::kernels::moe::decode_chunk_limit(lw.moe.experts, shape);
     const bool has_expert_lora = !lw.moe.expert_lora.empty();
-    const int cache_chunk_m =
-        (!is_prefill && !use_spill_moe && cache.active() && shape.top_k > 0)
-            ? std::min(decode_limit,
-                       (cache.min_occupied_slots + cache.fetch_scratch_slots) / shape.top_k)
+    const int s8tc_chunk_m =
+        (!is_prefill && !use_spill_moe && shape.top_k > 0)
+            ? (cache.active()
+                   ? std::min(decode_limit,
+                              (cache.min_occupied_slots + cache.fetch_scratch_slots) / shape.top_k)
+                   : decode_limit)
             : 0;
-    const bool chunk_s8tc_cache =
-        !is_prefill && !use_spill_moe && cache.active() && !has_expert_lora &&
-        lw.moe.shared_gate_inp.rows == 1 && cache_chunk_m >= 2 && tokens > cache_chunk_m &&
+    const bool chunk_s8tc_decode =
+        !is_prefill && !use_spill_moe && !has_expert_lora &&
+        lw.moe.shared_gate_inp.rows == 1 && s8tc_chunk_m >= 2 && tokens > s8tc_chunk_m &&
         tokens <= k_max_step_rows &&
-        seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, cache_chunk_m, shape);
+        seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, s8tc_chunk_m, shape);
     const bool can_s8tc =
         !is_prefill && !use_spill_moe && !has_expert_lora &&
-        (chunk_s8tc_cache || seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape));
+        (chunk_s8tc_decode ||
+         seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape));
     const bool can_nvfp4 =
         !is_prefill && !use_spill_moe && !has_expert_lora &&
         seppia::kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
@@ -2515,9 +2662,9 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
          lw.moe.experts.w13_format == weights::QuantFormat::mxfp4);
     const bool use_prefill_moe =
         use_spill_moe
-            ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
-                              tokens > moe::k_spill_max_decode_rows))
-            : (!chunk_s8tc_cache &&
+            ? (is_prefill &&
+               (spill_staged_prefill || c.is_measuring() || tokens > moe::k_spill_max_decode_rows))
+            : (!chunk_s8tc_decode &&
                nn::use_prefill_moe_path({.is_prefill = is_prefill,
                                          .tokens = tokens,
                                          .decode_limit = decode_limit,
@@ -2546,8 +2693,12 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const bool shared_pair_mx =
         seppia::kernels::dense::supports_mx_mma_pair(lw.moe.shared_gate, lw.moe.shared_up, tokens,
                                              cfg_.facts, cfg_.profile.precision.paths);
+    const int shared_fp8_m =
+        (!is_prefill && tokens <= k_max_step_rows) ? std::min(tokens, k_fp8_decode_strip_m)
+                                                   : tokens;
     const bool shared_pair_fp8 =
-        !shared_pair_mx && supports_fp8_a16_pair(lw.moe.shared_gate, lw.moe.shared_up, tokens);
+        !shared_pair_mx && (!is_prefill || tokens <= k_fp8_decode_strip_m) &&
+        supports_fp8_a16_pair(lw.moe.shared_gate, lw.moe.shared_up, shared_fp8_m);
 
     nn::Tensor<int32_t> top_idx{}, slot_idx{};
     nn::Tensor<float> top_wts{}, moe_acc{};
@@ -2595,12 +2746,17 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             gate_buf = sc.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
             auto fws_sc = sc.scope();
             const auto fws = alloc_fp8_a16_ws(sc, lw.moe.shared_gate.rows, lw.moe.shared_gate.cols,
-                                              tokens, cfg_.facts, true);
+                                              shared_fp8_m, cfg_.facts, true);
             if (!sc.is_measuring()) {
-                seppia::kernels::dense::fp8_a16_swiglu_bf16(
-                    x.data, tokens, lw.moe.shared_gate, lw.moe.shared_up, gate_buf.data,
-                    lw.moe.shared_gate.rows, fws, cfg_.facts, cfg_.profile.precision.paths,
-                    sc.stream);
+                for (int r0 = 0; r0 < tokens; r0 += k_fp8_decode_strip_m) {
+                    const int cm = std::min(k_fp8_decode_strip_m, tokens - r0);
+                    seppia::kernels::dense::fp8_a16_swiglu_bf16(
+                        x.data + static_cast<std::size_t>(r0) * lw.moe.shared_gate.cols, cm,
+                        lw.moe.shared_gate, lw.moe.shared_up,
+                        gate_buf.data + static_cast<std::size_t>(r0) * lw.moe.shared_gate.rows,
+                        lw.moe.shared_gate.rows, fws, cfg_.facts, cfg_.profile.precision.paths,
+                        sc.stream);
+                }
             }
         } else if ((q8_x || seppia::kernels::dense::is_native_format(lw.moe.shared_gate.format)) &&
                    seppia::kernels::dense::supports_gemv_swiglu(lw.moe.shared_gate, lw.moe.shared_up,
@@ -2613,11 +2769,63 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     cfg_.facts, cfg_.profile.precision.paths, sc.stream, 0,
                     gate_q8_ready ? gate_q8_slot : -1, sc.q8_ws);
             }
+        } else if (!is_prefill && tokens > seppia::kernels::dense::k_max_batch_decode_m &&
+                   (seppia::kernels::dense::can_prepare_q8_1(
+                        lw.moe.shared_gate, seppia::kernels::dense::k_max_batch_decode_m) ||
+                    seppia::kernels::dense::is_native_format(lw.moe.shared_gate.format)) &&
+                   seppia::kernels::dense::supports_gemv_swiglu(
+                       lw.moe.shared_gate, lw.moe.shared_up,
+                       seppia::kernels::dense::k_max_batch_decode_m) &&
+                   seppia::kernels::dense::can_prepare_q8_1(
+                       lw.moe.shared_down, seppia::kernels::dense::k_max_batch_decode_m)) {
+            const int sh_strip = seppia::kernels::dense::k_max_batch_decode_m;
+            const bool need_x_q8 =
+                !seppia::kernels::dense::is_native_format(lw.moe.shared_gate.format) &&
+                seppia::kernels::dense::can_prepare_q8_1(lw.moe.shared_gate, sh_strip);
+            const bool x_needs_sum =
+                seppia::kernels::dense::q8_1_needs_sum(lw.moe.shared_gate.format) ||
+                seppia::kernels::dense::q8_1_needs_sum(lw.moe.shared_up.format);
+            const bool strip_gate_q8 =
+                seppia::kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up,
+                                                           sh_strip);
+            const bool down_needs_sum =
+                seppia::kernels::dense::q8_1_needs_sum(lw.moe.shared_down.format);
+            auto strip_gate_buf =
+                strip_gate_q8 ? nn::Tensor<__nv_bfloat16>{}
+                              : sc.alloc<__nv_bfloat16>(sh_strip, lw.moe.shared_gate.rows);
+            if (!sc.is_measuring()) {
+                for (int r0 = 0; r0 < tokens; r0 += sh_strip) {
+                    const int cm = std::min(sh_strip, tokens - r0);
+                    const __nv_bfloat16* const x_strip =
+                        x.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(x.cols);
+                    __nv_bfloat16* const out_strip =
+                        shared_out.data +
+                        static_cast<std::size_t>(r0) *
+                            static_cast<std::size_t>(lw.moe.shared_down.rows);
+                    if (need_x_q8) {
+                        seppia::kernels::dense::prepare_q8_1(x_strip, cm, x.cols, x_needs_sum,
+                                                             sc.q8_ws, sc.stream, 0);
+                    }
+                    (void)seppia::kernels::dense::gemv_swiglu_bf16_prepared(
+                        x_strip, cm, x.cols, lw.moe.shared_gate, lw.moe.shared_up,
+                        strip_gate_q8 ? nullptr : strip_gate_buf.data, cfg_.facts,
+                        cfg_.profile.precision.paths, sc.stream, 0,
+                        strip_gate_q8 ? gate_q8_slot : -1, sc.q8_ws);
+                    if (!strip_gate_q8) {
+                        seppia::kernels::dense::prepare_q8_1(
+                            strip_gate_buf.data, cm, lw.moe.shared_down.cols, down_needs_sum,
+                            sc.q8_ws, sc.stream, gate_q8_slot);
+                    }
+                    seppia::kernels::dense::gemv_bf16_prepared(
+                        strip_gate_q8 ? nullptr : strip_gate_buf.data, cm, lw.moe.shared_down.cols,
+                        lw.moe.shared_down, out_strip, cfg_.facts, cfg_.profile.precision.paths,
+                        sc.stream, gate_q8_slot, sc.q8_ws);
+                }
+            }
+            return;
         } else {
             const nn::QuantAct qx_sh =
-                (tokens > seppia::kernels::dense::k_max_decode_m &&
-                 !any_fp8_decode_chunked(is_prefill, tokens,
-                                         {&lw.moe.shared_gate, &lw.moe.shared_up}))
+                (is_prefill && tokens > seppia::kernels::dense::k_max_decode_m)
                     ? nn::prepare_quant_act(sc, x, {&lw.moe.shared_gate, &lw.moe.shared_up},
                                             cfg_.facts, cfg_.profile.precision.paths)
                     : nn::QuantAct{};
@@ -2667,7 +2875,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 auto dec_sc = c.scope();
                 moe.decode_chunked(c, nn::MoeDecodeArgs{.x = x, .ws = mws});
             }
-            if (chunk_s8tc_cache) {
+            if (chunk_s8tc_decode) {
                 auto tail_sc = c.scope();
                 (void)c.alloc<float>(1, hidden);
                 const nn::Tensor<const __nv_bfloat16> x_tail{x.data, 1, hidden};
@@ -2691,7 +2899,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const auto mpol = nn::moe_launch_config(cfg_.facts, cfg_.profile.precision.paths);
         const bool use_pdl = mpol.pdl;
         const bool split_moe_fill =
-            !use_spill_moe && !use_exl3_v2 && !use_sh9 && !chunk_s8tc_cache &&
+            !use_spill_moe && !use_exl3_v2 && !use_sh9 && !chunk_s8tc_decode &&
             nn::can_split_moe_fill(
                 tokens, cache, lw.moe.experts,
                 {.fused_s8tc = fused_s8tc,
@@ -2721,7 +2929,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             kernels::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   &state_->step_in_dev->active_rows, c.stream);
         }
-        if (chunk_s8tc_cache) {
+        if (chunk_s8tc_decode) {
             if (shared_fork) {
                 if (!early_aux_fork) launch_forked_shared();
                 shared_fork->join();
@@ -2731,16 +2939,20 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const std::size_t hc_stride =
                 static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(hidden);
-            for (int r0 = 0; r0 < tokens; r0 += cache_chunk_m) {
-                const int cm = std::min(cache_chunk_m, tokens - r0);
+            const int num_chunks = balanced_chunk_count(tokens, s8tc_chunk_m);
+            for (int ci = 0, r0 = 0; ci < num_chunks; ++ci) {
+                const int cm = balanced_chunk_size(tokens, s8tc_chunk_m, ci);
                 const std::size_t pair_off =
                     static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
                 const int32_t* const chunk_top = top_idx.data + pair_off;
                 int32_t* const chunk_slot = slot_idx.data + pair_off;
                 const float* const chunk_wts = top_wts.data + pair_off;
-                seppia::kernels::moe::cache::remap(cache, chunk_top, cm * shape.top_k, chunk_slot, c.stream,
-                                           use_pdl);
-                seppia::kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+                if (cache.active()) {
+                    seppia::kernels::moe::cache::remap(cache, chunk_top, cm * shape.top_k,
+                                                       chunk_slot, c.stream, use_pdl);
+                    seppia::kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+                }
+                const int32_t* const chunk_exec = cache.active() ? chunk_slot : chunk_top;
                 __nv_bfloat16* const chunk_hc_norm =
                     hc_norm_out.data != nullptr
                         ? (hc_norm_out.data + static_cast<std::size_t>(r0) * hc_stride)
@@ -2748,11 +2960,11 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 if (seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, cm, shape)) {
                     const float* const chunk_slots_f32 = seppia::kernels::moe::up_down_s8tc_slots(
                         x_u16 + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden), cm,
-                        chunk_slot, chunk_wts, lw.moe.experts, mws, mpol, c.stream, shape, nullptr,
+                        chunk_exec, chunk_wts, lw.moe.experts, mws, mpol, c.stream, shape, nullptr,
                         nullptr, nullptr, nullptr, nullptr);
                     (void)kernels::hc_post_combine_moe_slots(
                         hc_state.data + static_cast<std::size_t>(r0) * hc_stride, chunk_slots_f32,
-                        chunk_slot, shape.top_k, shape.experts,
+                        chunk_exec, shape.top_k, shape.experts,
                         shared_out.data +
                             static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
                         shared_gate.data + static_cast<std::size_t>(r0),
@@ -2767,7 +2979,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                         x.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
                         cm, hidden};
                     moe.decode_chunked(c, nn::MoeDecodeArgs{.x = x_tail,
-                                                            .idx = chunk_slot,
+                                                            .idx = chunk_exec,
                                                             .wts = chunk_wts,
                                                             .out_f32 = tail_acc.data,
                                                             .ws = mws});
@@ -2782,6 +2994,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                         next_norm_w, chunk_hc_norm, cm, hidden, hc_count, model_.rms_norm_eps,
                         c.stream, nullptr, nullptr, cvec_dir);
                 }
+                r0 += cm;
             }
             if (hc_cache != nullptr) hc_cache->valid = false;
             return;
@@ -3045,10 +3258,14 @@ void Model::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_st
                             inj_ptr, hc_q8_valid, want_attn_q8, attn_taps, num_taps_, prev_slot,
                             x_q8_ready, hc_cache, is_prefill);
         const weights::Dense& attn_out_w = lw.full_attn ? lw.qsa.o : lw.gdn.out;
+        const int hc_write_fp8_m =
+            (!is_prefill && tokens <= k_max_step_rows) ? std::min(tokens, k_fp8_decode_strip_m)
+                                                       : tokens;
         const bool use_hc_write =
             hc_cache == nullptr && !is_prefill && hc_count == k_hc_count &&
-            seppia::kernels::dense::supports_fp8_a16(attn_out_w, tokens) &&
-            hc_uses_norm_down_fp8(lw.hc_mlp, tokens, hidden, eff_hc_lowrank(model_), true);
+            tokens <= k_max_step_rows &&
+            seppia::kernels::dense::supports_fp8_a16(attn_out_w, hc_write_fp8_m) &&
+            hc_uses_norm_down_fp8(lw.hc_mlp, tokens, hidden, eff_hc_lowrank(model_), true, false);
         const kernels::HcWriteSpec hc_write_spec{hc_state.data, inj_ptr};
         const kernels::HcWriteSpec* const hc_write_ptr = use_hc_write ? &hc_write_spec : nullptr;
         auto attn_out =
@@ -3260,8 +3477,10 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key,
         weights_->hc_head.down.format == weights::QuantFormat::fp8 ||
         weights_->hc_head.up.format == weights::QuantFormat::fp8;
     HcPrefillCache hc_cache =
-        (!has_fp8_hc && rows >= k_hc_prefill_min_tokens) ? init_hc_prefill_cache(c, rows)
-                                                         : HcPrefillCache{};
+        (!has_fp8_hc && rows >= k_hc_prefill_min_tokens)
+            ? init_hc_prefill_cache(c, rows,
+                                    std::min(rows, seppia::kernels::dense::k_max_batch_decode_m))
+            : HcPrefillCache{};
     HcPrefillCache* const hc_cache_ptr = hc_cache.enabled ? &hc_cache : nullptr;
     auto hc_norm = hc_cache.enabled ? nn::Tensor<__nv_bfloat16>{}
                                     : c.alloc<__nv_bfloat16>(rows, hc_dim);
@@ -3830,24 +4049,28 @@ void Model::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices
             const PrefillSlice& s = slices[0];
             state_->fork_event.record(c.stream);
             state_->fork_event.wait(state_->aux_stream.get());
-            if (paged_solo) {
-                active_drafter->observe_slot(0, s.kv.start_pos, s.safe_tokens, tap_for(s),
-                                             state_->aux_stream.get());
-            } else {
-                active_drafter->note_prompt(s.safe_tokens, tap_for(s), s.kv.start_pos,
-                                            state_->aux_stream.get());
-            }
+            models::notify_drafter_prefill({
+                .drafter = active_drafter,
+                .tokens = s.safe_tokens,
+                .taps_dev = tap_for(s),
+                .slot_id = 0,
+                .pos0 = s.kv.start_pos,
+                .force_slot_api = paged_solo,
+                .stream = state_->aux_stream.get(),
+            });
             state_->prefill_draft_event.record(state_->aux_stream.get());
             state_->prefill_draft_pending = true;
         } else {
             for (const PrefillSlice& s : slices) {
-                if (packed_slices || paged_solo || s.kv.slot_id > 0) {
-                    active_drafter->observe_slot(s.kv.slot_id, s.kv.start_pos, s.safe_tokens,
-                                                 tap_for(s), c.stream);
-                } else {
-                    active_drafter->note_prompt(s.safe_tokens, tap_for(s), s.kv.start_pos,
-                                                c.stream);
-                }
+                models::notify_drafter_prefill({
+                    .drafter = active_drafter,
+                    .tokens = s.safe_tokens,
+                    .taps_dev = tap_for(s),
+                    .slot_id = s.kv.slot_id,
+                    .pos0 = s.kv.start_pos,
+                    .force_slot_api = packed_slices || paged_solo,
+                    .stream = c.stream,
+                });
             }
         }
     }
@@ -4000,7 +4223,15 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
                                   ? state_->dev_batch_taps
                                   : nullptr))
                     : nullptr;
-            active_drafter->observe_slot(slot_id, req.start_pos, req.tokens, short_taps, stream);
+            models::notify_drafter_prefill({
+                .drafter = active_drafter,
+                .tokens = req.tokens,
+                .taps_dev = short_taps,
+                .slot_id = slot_id,
+                .pos0 = req.start_pos,
+                .force_slot_api = true,
+                .stream = stream,
+            });
         }
 
         if (slot_id == 0) state_->cur_pos = req.start_pos + total;
@@ -4067,7 +4298,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
         if (st != nullptr && st->has_ple) st->ple_prefetch.cancel_noexcept();
     });
     VramLoan scratch_loan;
-    moe::SpillMoe::PrefillScope spill_guard;
+    moe::Spill::PrefillScope spill_guard;
     struct SpillPrefillBind {
         State* st = nullptr;
         ~SpillPrefillBind() noexcept {

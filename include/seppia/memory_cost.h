@@ -98,9 +98,15 @@ constexpr std::size_t safety_bytes(std::size_t raw_bytes) noexcept {
 
 constexpr std::size_t wddm_steady_floor_bytes(std::size_t vram_bytes) noexcept {
     if (vram_bytes < (static_cast<std::size_t>(6) << 30)) return static_cast<std::size_t>(448) << 20;
-    if (vram_bytes < (static_cast<std::size_t>(10) << 30)) return static_cast<std::size_t>(640) << 20;
-    if (vram_bytes < (static_cast<std::size_t>(15) << 30)) return static_cast<std::size_t>(960) << 20;
-    return static_cast<std::size_t>(1280) << 20;
+    return static_cast<std::size_t>(640) << 20;
+}
+
+constexpr std::size_t physical_free_vram_bytes(std::size_t cuda_free_bytes,
+                                               std::size_t nvml_free_bytes, bool has_nvml_free,
+                                               bool is_wddm, bool is_unified_memory) noexcept {
+    if (!has_nvml_free) return cuda_free_bytes;
+    if (is_wddm && !is_unified_memory) return nvml_free_bytes;
+    return min_size(cuda_free_bytes, nvml_free_bytes);
 }
 
 constexpr std::size_t usable_with_floor(std::size_t free_bytes, std::size_t floor_bytes,
@@ -321,7 +327,9 @@ constexpr PoolGeometry clamp_pool_geometry_pages(PoolGeometry geom,
 }
 
 struct DeviceCapacityInput {
-    std::size_t reported_free_bytes = 0;
+    std::size_t cuda_free_bytes = 0;
+    std::size_t nvml_free_bytes = 0;
+    bool has_nvml_free = false;
     std::size_t total_bytes = 0;
     std::size_t owned_bytes = 0;
     std::size_t nvml_process_usage_bytes = 0;
@@ -330,6 +338,7 @@ struct DeviceCapacityInput {
     bool has_external_baseline = false;
     std::size_t graph_pool_reserved_bytes = 0;
     std::size_t default_mempool_reserved_bytes = 0;
+    bool is_wddm = false;
     bool is_unified_memory = false;
     std::size_t host_total_ram_bytes = 0;
 };
@@ -342,10 +351,13 @@ struct DeviceCapacity {
 };
 
 constexpr DeviceCapacity observe_device_capacity(DeviceCapacityInput in) noexcept {
+    const std::size_t reported_free = physical_free_vram_bytes(
+        in.cuda_free_bytes, in.nvml_free_bytes, in.has_nvml_free, in.is_wddm,
+        in.is_unified_memory);
     const std::size_t pool_reserved =
         sat_add(in.graph_pool_reserved_bytes, in.default_mempool_reserved_bytes);
     const std::size_t owned_plus_pools = sat_add(in.owned_bytes, pool_reserved);
-    const std::size_t device_used = sat_sub(in.total_bytes, in.reported_free_bytes);
+    const std::size_t device_used = sat_sub(in.total_bytes, reported_free);
     const std::size_t fallback_used =
         (!in.is_unified_memory && in.has_external_baseline)
             ? sat_sub(device_used, in.external_baseline_used_bytes)
@@ -365,7 +377,7 @@ constexpr DeviceCapacity observe_device_capacity(DeviceCapacityInput in) noexcep
                    : in.owned_bytes);
     const std::size_t remaining = sat_sub(cap, cap_used);
     DeviceCapacity out{};
-    out.free_bytes = min_size(in.reported_free_bytes, remaining);
+    out.free_bytes = min_size(reported_free, remaining);
     out.cap_bytes = cap;
     out.used_bytes = telemetry_used;
     out.accounted_used_bytes = cap_used;
@@ -404,8 +416,9 @@ constexpr std::size_t effective_vram_budget_bytes(
 }
 
 constexpr VramHeadroom plan_headroom(VramProbeInput in) noexcept {
-    std::size_t free_b =
-        in.has_nvml_free ? min_size(in.cuda_free_bytes, in.nvml_free_bytes) : in.cuda_free_bytes;
+    std::size_t free_b = physical_free_vram_bytes(in.cuda_free_bytes, in.nvml_free_bytes,
+                                                  in.has_nvml_free, in.is_wddm,
+                                                  in.is_unified_memory);
     if (in.is_unified_memory) {
         free_b = min_size(free_b, in.host_effective_avail_bytes);
     }
@@ -945,10 +958,11 @@ struct ChoiceRank {
     int ctx_tokens = 0;
     std::size_t profile_order = 0;
     int protected_work[7] = {0, 0, 0, 0, 0, 0, 0};
+    bool uses_kv_resident = false;
     bool is_fully_resident = false;
     std::size_t tier_order = 0;
     bool has_pinned_host_table = false;
-    bool uses_kv_resident = false;
+    bool allows_direct_dispatch = true;
     std::size_t working_set_order = 0;
     std::size_t resident_experts = 0;
     int min_cached_slots = 0;
@@ -961,7 +975,13 @@ struct ChoiceRank {
 constexpr int compare_choice_rank(const ChoiceRank& a, const ChoiceRank& b) noexcept {
     if (a.ctx_tokens != b.ctx_tokens) return a.ctx_tokens > b.ctx_tokens ? 1 : -1;
     if (a.profile_order != b.profile_order) return a.profile_order < b.profile_order ? 1 : -1;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 3; ++i) {
+        if (a.protected_work[i] != b.protected_work[i]) {
+            return a.protected_work[i] > b.protected_work[i] ? 1 : -1;
+        }
+    }
+    if (a.uses_kv_resident != b.uses_kv_resident) return !a.uses_kv_resident ? 1 : -1;
+    for (int i = 3; i < 7; ++i) {
         if (a.protected_work[i] != b.protected_work[i]) {
             return a.protected_work[i] > b.protected_work[i] ? 1 : -1;
         }
@@ -971,7 +991,9 @@ constexpr int compare_choice_rank(const ChoiceRank& a, const ChoiceRank& b) noex
     if (a.has_pinned_host_table != b.has_pinned_host_table) {
         return a.has_pinned_host_table ? 1 : -1;
     }
-    if (a.uses_kv_resident != b.uses_kv_resident) return !a.uses_kv_resident ? 1 : -1;
+    if (a.allows_direct_dispatch != b.allows_direct_dispatch) {
+        return a.allows_direct_dispatch ? 1 : -1;
+    }
     if (a.working_set_order != b.working_set_order) {
         return a.working_set_order < b.working_set_order ? 1 : -1;
     }
@@ -994,12 +1016,12 @@ struct ChoiceUpperBound {
     int max_ctx_tokens = 0;
     std::size_t min_profile_order = 0;
     bool can_beat_protected_work = true;
-    bool loses_protected_work = false;
+    bool must_use_kv_resident = false;
     bool can_be_fully_resident = true;
     std::size_t min_tier_order = 0;
     bool can_promote_direct_elastic_gpu = false;
     bool can_have_pinned_host_table = true;
-    bool must_use_kv_resident = false;
+    bool can_allow_direct_dispatch = true;
     std::size_t min_working_set_order = 0;
     std::size_t max_resident_experts = k_size_max;
     int max_min_cached_slots = 2147483647;
@@ -1030,14 +1052,16 @@ constexpr bool can_outrank(const ChoiceUpperBound& ub, const ChoiceRank& winner)
         return ub.min_profile_order < winner.profile_order;
     }
     if (ub.can_beat_protected_work) return true;
-    if (ub.loses_protected_work) return false;
+    if (ub.must_use_kv_resident != winner.uses_kv_resident) return !ub.must_use_kv_resident;
     if (ub.can_be_fully_resident != winner.is_fully_resident) return ub.can_be_fully_resident;
     const std::size_t eff_tier = choice_effective_min_tier_order(ub);
     if (eff_tier != winner.tier_order) return eff_tier < winner.tier_order;
     if (ub.can_have_pinned_host_table != winner.has_pinned_host_table) {
         return ub.can_have_pinned_host_table;
     }
-    if (ub.must_use_kv_resident != winner.uses_kv_resident) return !ub.must_use_kv_resident;
+    if (ub.can_allow_direct_dispatch != winner.allows_direct_dispatch) {
+        return ub.can_allow_direct_dispatch;
+    }
     if (ub.min_working_set_order != winner.working_set_order) {
         return ub.min_working_set_order < winner.working_set_order;
     }

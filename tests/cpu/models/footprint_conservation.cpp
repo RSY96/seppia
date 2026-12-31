@@ -631,8 +631,10 @@ void require_feasible(const mem::MemoryPlan& plan) {
 
 void check_card(const mem::DeviceSnapshot& card, const mem::HostSnapshot& host,
                 const mem::CardAllocation& alloc, std::size_t shared_bytes = 0) {
-    std::size_t available = card.cuda_free_bytes;
-    if (card.has_nvml_free) available = std::min(available, card.nvml_free_bytes);
+    std::size_t available = std::min(
+        mem::physical_free_vram_bytes(card.cuda_free_bytes, card.nvml_free_bytes,
+                                      card.has_nvml_free, card.is_wddm, card.is_unified_memory),
+        card.total_vram_bytes);
     if (card.is_unified_memory) {
         available = std::min({available, host.mem.available_bytes, host.mem.commit_available_bytes});
     }
@@ -708,6 +710,7 @@ void check_budgets(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& dev
         if (ram != k_host_gib.front()) continue;
         auto tight = dev;
         tight.cuda_free_bytes = plan.cards[0].static_weights_bytes - 1u;
+        if (tight.has_nvml_free) tight.nvml_free_bytes = tight.cuda_free_bytes;
         const auto refused = mem::plan(std::span{&tight, 1u}, host, fp, req);
         SEPPIA_TEST_CHECK(!refused.is_feasible && refused.reject_reason.find("VRAM") != std::string::npos);
         ++counts.no_vram;
@@ -725,6 +728,7 @@ void check_budgets(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& dev
                  : 0u);
         for (const std::size_t bytes : {exact - 1u, exact, exact + 1u}) {
             tight.cuda_free_bytes = bytes;
+            if (tight.has_nvml_free) tight.nvml_free_bytes = bytes;
             const auto planned = mem::plan(std::span{&tight, 1u}, host, fp, fit);
             require_feasible(planned);
             SEPPIA_TEST_EQ(planned.pool.kv.ctx_tokens, bytes < exact ? 2048 : 2049);
@@ -1799,7 +1803,7 @@ void test_tied_word_tables() {
                 weights::safetensors::write_file(st, tensors);
                 const weights::checkpoint::Bundle bundle(st);
                 const auto head = weights::output_weight_name(false, prefix, embed + ".weight",
-                    [&](std::string_view name) { return weights::has_dense_weight(bundle, name); });
+                    [&](std::string_view name) { return weights::has_weight_stem(bundle, name); });
                 SEPPIA_TEST_EQ(head, stem + ".weight");
                 const auto bytes = expected_aligned(n / 2) + expected_aligned(n / 16);
                 check(tied ? bytes : data.size(), bytes, F::nvfp4, L::row_major, !tied);

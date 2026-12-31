@@ -288,6 +288,7 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
         on_tokens_chunk);
 
     active_req.req->stats.spec_rounds += spec_stats.rounds;
+    active_req.req->stats.spec_plain_rounds += spec_stats.plain_rounds;
     active_req.req->stats.spec_draft_tokens += spec_stats.draft_tokens;
     active_req.req->stats.spec_accepted_tokens += spec_stats.accepted_tokens;
     active_req.req->stats.generated_tokens = static_cast<int>(active_req.req->committed_gen.size());
@@ -1030,11 +1031,11 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
                             plan.drafter_max_tokens > 0 && eff_verify_cap > active_decode_count &&
                             !(active_decode_count >= 2 &&
                               batch_draft_policy_.is_batch_spec_paused());
-    constexpr int k_batch_suffix_burst_tokens = 12;
     const int suffix_max_tokens =
         (plan.max_suffix_slots > 0 && eff_verify_cap > active_decode_count)
             ? std::max(plan.drafter_max_tokens,
-                       std::min(k_batch_suffix_burst_tokens, eff_verify_cap - active_decode_count))
+                       std::min(spec::k_batch_suffix_burst_tokens,
+                                eff_verify_cap - active_decode_count))
             : plan.drafter_max_tokens;
     plan.stride_tokens = std::max(1, suffix_max_tokens);
 
@@ -1811,6 +1812,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
                                     static_cast<float>(std::min(proposed, accepted_drafts + 1));
             slot_gate.observe_spec_round(proposed, accepted_drafts, step_round_ms);
         } else if (drafter_ != nullptr && !emit.grammar_rejected && committed_tokens > 0) {
+            ++ar.req->stats.spec_plain_rounds;
             slot_gate.observe_plain_round(committed_tokens, step_round_ms);
         }
         total_committed_tokens += committed_tokens;

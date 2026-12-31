@@ -248,18 +248,6 @@ constexpr TensorNamingSchema k_inkling2_schema{
     .sidecar_drafter = sidecar_drafter,
 };
 
-spec::Kind drafter_for_path(const std::filesystem::path& path) {
-    if (spec::dflash2::is_dflash2_checkpoint(path)) return spec::Kind::dflash2;
-    if (path.empty()) return spec::Kind::none;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return spec::Kind::none;
-    try {
-        return sidecar_drafter(weights::checkpoint::Bundle(path));
-    } catch (...) {
-        return spec::Kind::none;
-    }
-}
-
 mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
@@ -328,11 +316,27 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         static_cast<std::size_t>(16u) * static_cast<std::size_t>(logits_stride) * sizeof(float) +
         static_cast<std::size_t>(16u) * k_num_taps * static_cast<std::size_t>(hidden) *
             sizeof(uint16_t);
+    const kv::Format probe_kv_fmt =
+        ((k_all_kv_formats_mask & kv_format_bit(in.profile.precision.kv)) != 0u)
+            ? in.profile.precision.kv
+            : kv::Format::k8v4;
+    const int gather_ctx =
+        (in.profile.ctx.mode == mem::CtxMode::fixed && in.profile.ctx.tokens > 0)
+            ? in.profile.ctx.tokens
+            : (cfg.max_position_embeddings > 0 ? cfg.max_position_embeddings
+                                               : std::max(16, in.profile.ctx.tokens));
+    const int gather_pages = math::ceil_div(std::max(16, gather_ctx), k_page_tokens);
+    const ModelConfig gather_cfg = arch.to_model_config();
+    const std::size_t paged_gather_bytes =
+        static_cast<std::size_t>(gather_pages) *
+        (kv::k_bytes(probe_kv_fmt, k_page_tokens, gather_cfg) +
+         kv::v_bytes(probe_kv_fmt, k_page_tokens, gather_cfg) +
+         kv::aux_bytes(probe_kv_fmt, k_page_tokens, gather_cfg));
     const std::size_t prefill_bytes =
-        eff_chunk * static_cast<std::size_t>(hidden) * 96u + decode_out_bytes;
+        eff_chunk * static_cast<std::size_t>(hidden) * 96u + decode_out_bytes + paged_gather_bytes;
     const std::size_t min_prefill_bytes =
         std::min<std::size_t>(eff_chunk, 256u) * static_cast<std::size_t>(hidden) * 96u +
-        decode_out_bytes;
+        decode_out_bytes + paged_gather_bytes;
     const std::size_t q_dim =
         static_cast<std::size_t>(std::max(1, cfg.q_heads)) *
         static_cast<std::size_t>(std::max(1, cfg.head_dim));
@@ -375,6 +379,11 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     fp.decode_scratch_bytes = std::max<std::size_t>(
         fp.decode_scratch_bytes,
         mem::sat_add(decode_base_est, seppia::kernels::dense::q8_workspace_bytes()));
+    fp.warm_graphs = warm_graph_profile({
+        .has_drafter = in.has_drafter,
+        .record_taps = in.has_drafter,
+        .graph_layers = visits,
+    });
     return fp;
 }
 
@@ -430,7 +439,7 @@ const Family& family() noexcept {
                           .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = nn::k_max_spec_verify_rows},
             },
-        .drafter_for_path = &drafter_for_path,
+        .drafter_for_path = &models::sidecar_drafter_for_path<&sidecar_drafter>,
         .probe_vision = &probe_vision,
     };
     return k_family;

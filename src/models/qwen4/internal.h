@@ -72,7 +72,73 @@ inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_evict_tree_m = spec::DraftCostModel::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 256;
-inline constexpr int k_short_prefill_tokens = 16;
+inline constexpr int k_ple_prev_ring_slots = 64;
+static_assert((k_ple_prev_ring_slots & (k_ple_prev_ring_slots - 1)) == 0);
+
+struct PlePrevRing {
+    PlePrevRing() = default;
+    ~PlePrevRing() noexcept { teardown(); }
+
+    PlePrevRing(const PlePrevRing&) = delete;
+    PlePrevRing& operator=(const PlePrevRing&) = delete;
+    PlePrevRing(PlePrevRing&&) noexcept = default;
+    PlePrevRing& operator=(PlePrevRing&&) noexcept = default;
+
+    int32_t* host_buf = nullptr;
+    std::array<cuda::Event, k_ple_prev_ring_slots> done;
+    std::array<bool, k_ple_prev_ring_slots> in_flight{};
+    int next_slot = 0;
+
+    void bind(int32_t* pinned_buf) {
+        drain();
+        host_buf = pinned_buf;
+        next_slot = 0;
+        for (auto& ev : done) {
+            if (!ev) ev = cuda::Event::create();
+        }
+    }
+
+    void upload(int32_t* dst_dev, std::span<const int32_t> src, Stream stream) {
+        if (src.empty() || dst_dev == nullptr || host_buf == nullptr) return;
+        SEPPIA_CHECK(src.size() <= static_cast<std::size_t>(k_max_ple_ngram),
+                     "qwen4::PlePrevRing: source exceeds k_max_ple_ngram");
+        const int ring = next_slot;
+        next_slot = (ring + 1) & (k_ple_prev_ring_slots - 1);
+        const auto idx = static_cast<std::size_t>(ring);
+        if (in_flight[idx] && done[idx]) {
+            cuda::sync_stage(done[idx]);
+            in_flight[idx] = false;
+        }
+        int32_t* const host_prev = host_buf + idx * static_cast<std::size_t>(k_max_ple_ngram);
+        std::copy_n(src.data(), src.size(), host_prev);
+        CUDA_CHECK(cudaMemcpyAsync(dst_dev, host_prev, src.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        if (done[idx]) {
+            done[idx].record(stream);
+            in_flight[idx] = true;
+        }
+    }
+
+    void drain() {
+        for (std::size_t i = 0; i < done.size(); ++i) {
+            if (in_flight[i] && done[i]) {
+                cuda::sync_stage(done[i]);
+                in_flight[i] = false;
+            }
+        }
+    }
+
+    void teardown() noexcept {
+        for (std::size_t i = 0; i < done.size(); ++i) {
+            if (in_flight[i] && done[i]) {
+                cuda::drain_teardown(done[i]);
+                in_flight[i] = false;
+            }
+        }
+        host_buf = nullptr;
+        next_slot = 0;
+    }
+};
 
 struct StepInDev {
     int32_t tokens[k_max_step_rows]{};
@@ -224,8 +290,8 @@ struct Weights {
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::unique_ptr<moe::SpillMoe> spill_moe;
-    moe::MoeCache moe_cache;
+    std::unique_ptr<moe::Spill> spill_moe;
+    moe::Cache moe_cache;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -264,7 +330,7 @@ struct State {
     bool kv_grow_active = false;
 
     cuda::Arena kv_fixed_arena;
-    moe::SpillMoe::PrefillScope* active_spill_prefill = nullptr;
+    moe::Spill::PrefillScope* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
     cuda::DmaBatch park_dma;
 
@@ -419,8 +485,7 @@ struct State {
     cuda::PinnedHost io_pinned;
     spec::TreeDraftMeta* host_tree_meta_pinned = nullptr;
     std::array<seppia::kernels::TreeSpec*, 2> host_tree_spec_ring = {nullptr, nullptr};
-    int32_t* host_ple_prev_ring = nullptr;
-    int ple_prev_ring_slot = 0;
+    PlePrevRing ple_prev_ring;
     int32_t* host_out_token_pinned = nullptr;
     seppia::kernels::head::Acceptance* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;

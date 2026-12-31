@@ -99,17 +99,8 @@ HcWeights load_hc(models::Loader& ld, weights::QuantFormat target_dense,
     return hc;
 }
 
-mem::LayerExpertPlan layer_expert_plan_for(const mem::MemoryPlan& plan, int layer,
-                                           int experts) noexcept {
-    for (const mem::LayerExpertPlan& lp : plan.expert_layers) {
-        if (lp.layer == layer) return lp;
-    }
-    return mem::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
-}
-
-bool is_layer_host_backed(const mem::LayerExpertPlan& lp, int experts) noexcept {
-    return lp.peer_vram_slots == 0 && (lp.primary_vram_slots < experts || lp.ram_slots > 0);
-}
+using mem::is_layer_host_backed;
+using mem::layer_expert_plan_for;
 
 void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Stream stream) {
     std::vector<weights::MoeS8tcJob> host_jobs;
@@ -125,6 +116,14 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
 
 bool try_build_hybrid_spill(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
                             Stream stream) {
+    const bool has_expert_lora = std::any_of(
+        w.layers.begin(), w.layers.end(),
+        [](const LayerWeights& lw) noexcept { return !lw.moe.expert_lora.empty(); });
+    if (has_expert_lora) {
+        SEPPIA_CHECK(cfg.memory_plan.resolved_spill_mode != SpillMode::hybrid,
+                     "qwen4 load: hybrid spilled MoE cannot run with active 3D MoE LoRA");
+        return false;
+    }
     std::vector<moe::PinnedSpillLayerBinding> bindings;
     bindings.reserve(w.layers.size());
     for (std::size_t il = 0; il < w.layers.size(); ++il) {

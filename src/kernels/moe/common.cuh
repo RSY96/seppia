@@ -246,14 +246,8 @@ __device__ __forceinline__ uint16_t eval_up_act_bf16(float a, float b, float swi
     }
 }
 
-__host__ __device__ constexpr int expert_block_qk(QuantFormat fmt) noexcept {
-    return quant::expert_block_qk(fmt);
-}
-
-__host__ __device__ constexpr std::size_t expert_row_bytes(QuantFormat fmt,
-                                                           int cols) noexcept {
-    return quant::expert_row_bytes(fmt, cols);
-}
+using quant::expert_block_qk;
+using quant::expert_row_bytes;
 
 
 template <GatedAct k_act>
@@ -812,7 +806,8 @@ __device__ __forceinline__ void quantize_q8_1_coop(
 
 
 void launch_quantize_q8_mma_u4(const uint16_t* act, int nslots, int inter, uint32_t* q8_qs,
-                               float2* q8_ds, bool enable_pdl, cudaStream_t stream);
+                               float2* q8_ds, bool enable_pdl, cudaStream_t stream,
+                               const int32_t* idx = nullptr);
 
 void up_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
              uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,

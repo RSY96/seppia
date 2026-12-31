@@ -278,19 +278,19 @@ int Model::resize_kv(const KvResizeRequest& req) {
     switch (req.mode) {
         case KvResizeMode::grow: {
             const models::ElasticVmmOutcome res =
-                state_->kv.grow_pages(req.target, req.min_or_tail, elastic_kv_args());
+                state_->kv.grow_pages(req.target_pages, req.min_pages, elastic_kv_args());
             sync_model_info();
             return res.mapped_pages;
         }
         case KvResizeMode::shrink: {
             const models::ElasticVmmOutcome res =
-                state_->kv.shrink_pages(req.target, req.release_to_driver, elastic_kv_args());
+                state_->kv.shrink_pages(req.target_pages, req.release_to_driver, elastic_kv_args());
             sync_model_info();
             return res.mapped_pages;
         }
         case KvResizeMode::clamp_ctx:
-            if (req.target > 0) {
-                state_->kv.clamp_max_ctx(req.target, req.min_or_tail);
+            if (req.max_ctx_tokens > 0) {
+                state_->kv.clamp_max_ctx(req.max_ctx_tokens, req.tail_pages);
                 cfg_.max_ctx_tokens = std::min(cfg_.max_ctx_tokens, state_->kv.max_ctx);
                 sync_model_info();
             }
@@ -533,8 +533,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const bool taps = drafter_ && drafter_->has_taps();
     const bool fast_head =
         pruned_head_.ready || dense::supports_s8tc_q6k_topk(weights_->unembed, 1, 1);
-    models::WarmFlags warm_flags = models::k_warm_topk_verify | models::k_warm_dense_verify_slow |
-                                   models::k_warm_dense_decode | models::k_warm_seal_after;
+    static_assert(k_decode_widths.back() == seppia::kernels::control::k_max_decode_rows);
+    models::WarmFlags warm_flags = k_base_warm_flags;
     if (cfg_.use_cuda_graphs) warm_flags |= models::k_warm_graphs_enabled;
     if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
     if (fast_head) warm_flags |= models::k_warm_fast_head;

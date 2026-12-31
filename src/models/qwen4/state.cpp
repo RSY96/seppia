@@ -97,6 +97,19 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
         state_->prefill_tok_ring.is_ready()) {
         s.packed_prefill_cap_tokens =
             std::min(prefill_chunk_cap(), state_->prefill_tok_ring.capacity_tokens());
+        if (weights_ != nullptr) {
+            bool has_s8tc = seppia::kernels::dense::any_s8tc_dense({&weights_->lm_head});
+            for (const LayerWeights& lw : weights_->layers) {
+                if (has_s8tc) break;
+                has_s8tc = seppia::kernels::dense::any_s8tc_dense(
+                    {&lw.qsa.q, &lw.qsa.qkv, &lw.qsa.o, &lw.gdn.qkv, &lw.gdn.qkv_z, &lw.gdn.out,
+                     &lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_down});
+            }
+            if (has_s8tc) {
+                s.packed_prefill_regime_caps = {seppia::kernels::dense::k_max_decode_m,
+                                                seppia::kernels::dense::k_small_gemm_max_m};
+            }
+        }
     }
     s.has_offloaded_experts =
         (weights_ != nullptr &&
@@ -545,7 +558,7 @@ int Model::resize_kv(const KvResizeRequest& req) {
             sync_pending_draft_prompt();
             std::array<Stream, 2> aux{};
             const int mapped =
-                state_->kv.grow_pages(req.target, req.min_or_tail, make_elastic_kv_args(aux))
+                state_->kv.grow_pages(req.target_pages, req.min_pages, make_elastic_kv_args(aux))
                     .mapped_pages;
             sync_model_info();
             return mapped;
@@ -555,14 +568,14 @@ int Model::resize_kv(const KvResizeRequest& req) {
             std::array<Stream, 2> aux{};
             const int mapped =
                 state_->kv
-                    .shrink_pages(req.target, req.release_to_driver, make_elastic_kv_args(aux))
+                    .shrink_pages(req.target_pages, req.release_to_driver, make_elastic_kv_args(aux))
                     .mapped_pages;
             sync_model_info();
             return mapped;
         }
         case KvResizeMode::clamp_ctx:
-            if (req.target > 0) {
-                state_->kv.clamp_max_ctx(req.target, req.min_or_tail);
+            if (req.max_ctx_tokens > 0) {
+                state_->kv.clamp_max_ctx(req.max_ctx_tokens, req.tail_pages);
                 const int ratio = model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio
                                                                     : k_idx_compress;
                 state_->max_qsa_blocks =

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda/check.h"
+#include "cuda/stream.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -159,6 +160,16 @@ __device__ __forceinline__ uint2 pdl_load_gpu_relaxed_u2(const void* ptr) {
 #endif
 }
 
+__device__ __forceinline__ int32_t pdl_load_res_table(const int32_t* res_table, int hpid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return pdl_load_gpu_relaxed_i32(res_table + hpid);
+#else
+    int32_t v;
+    asm("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(res_table + hpid));
+    return v;
+#endif
+}
+
 __device__ __forceinline__ int2 pdl_load_gpu_relaxed_i32x2(const int2* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     int2 v;
@@ -182,6 +193,16 @@ __device__ __forceinline__ uint4 pdl_load_gpu_relaxed_u4(const void* ptr) {
 }
 
 // Volatile inline-PTX loads stay ordered around griddepcontrol.wait (CacheGlobal uses .cg for read-only weights).
+__device__ __forceinline__ uint2 pdl_load_dep_u2(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint2 v;
+    asm volatile("ld.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return *static_cast<const uint2*>(ptr);
+#endif
+}
+
 template <bool CacheGlobal = false>
 __device__ __forceinline__ uint4 pdl_load_dep_u4(const void* ptr) {
     uint4 v;
@@ -330,30 +351,28 @@ inline int pdl_cluster_max_size_for(const void* kernel, dim3 block, std::size_t 
         if (cur == 0u) break;
     }
 
-    cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
     int max_cl = 1;
     int cc_major = 0;
     int cluster_attr = 0;
-    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-        cc_major >= 9 &&
-        cudaDeviceGetAttribute(&cluster_attr, cudaDevAttrClusterLaunch, dev) == cudaSuccess &&
-        cluster_attr != 0) {
-        cudaLaunchConfig_t qcfg{};
-        qcfg.gridDim = dim3(4u);
-        qcfg.blockDim = block;
-        qcfg.dynamicSmemBytes = smem_bytes;
-        if (cudaOccupancyMaxPotentialClusterSize(&max_cl, kernel, &qcfg) != cudaSuccess ||
-            max_cl < 1) {
+    {
+        seppia::cuda::CaptureModeScope capture_scope(cudaStreamCaptureModeRelaxed);
+        if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) ==
+                cudaSuccess &&
+            cc_major >= 9 &&
+            cudaDeviceGetAttribute(&cluster_attr, cudaDevAttrClusterLaunch, dev) == cudaSuccess &&
+            cluster_attr != 0) {
+            cudaLaunchConfig_t qcfg{};
+            qcfg.gridDim = dim3(4u);
+            qcfg.blockDim = block;
+            qcfg.dynamicSmemBytes = smem_bytes;
+            if (cudaOccupancyMaxPotentialClusterSize(&max_cl, kernel, &qcfg) != cudaSuccess ||
+                max_cl < 1) {
+                (void)cudaGetLastError();
+                max_cl = 1;
+            }
+        } else {
             (void)cudaGetLastError();
-            max_cl = 1;
         }
-    } else {
-        (void)cudaGetLastError();
-    }
-    if (swapped) {
-        cudaStreamCaptureMode cur_mode = prev_mode;
-        (void)cudaThreadExchangeStreamCaptureMode(&cur_mode);
     }
 
     for (std::size_t probe = 0; probe < k_cache_cap; ++probe) {

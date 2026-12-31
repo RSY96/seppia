@@ -2,6 +2,7 @@
 
 #include "core/bump.h"
 #include "core/math.h"
+#include "mem/graph_cost.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
@@ -14,6 +15,7 @@
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -33,11 +35,11 @@ inline constexpr int k_top_k = 8;
 inline constexpr int k_shared_inter = 512;
 inline constexpr int k_max_decode_m = 8;
 inline constexpr int k_max_step_rows = 128;
+inline constexpr std::array<std::uint8_t, 19> k_step_row_buckets = {
+    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
+static_assert(k_step_row_buckets.back() == k_max_step_rows);
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_min_vram_clamped_chunk = 512;
-
-inline constexpr std::string_view k_supported_kv_formats =
-    "bf16, fp8, int8, seal4, seal42, seal3, seal2";
 
 inline int effective_full_interval(const ModelConfig& m) noexcept {
     return m.full_attn_interval > 0 ? m.full_attn_interval : k_full_interval;
@@ -64,17 +66,6 @@ constexpr int gdn_layer_count(const ModelConfig& cfg) noexcept {
     return cfg.num_layers - full_layer_count(cfg);
 }
 
-constexpr bool supports_kv_format(kv::Format fmt) noexcept {
-    return kernels::attn::gqa_supports_kv_format(fmt);
-}
-
-inline kv::Format require_kv_format(kv::Format requested) {
-    if (supports_kv_format(requested)) return requested;
-    throw std::invalid_argument(
-        "qwen35: unsupported KV format '" + std::string(kv::name_of(requested)) +
-        "' (supported: " + std::string(k_supported_kv_formats) + ")");
-}
-
 struct KvPlaneBytes {
     std::size_t k = 0;
     std::size_t v = 0;
@@ -85,7 +76,7 @@ struct KvPlaneBytes {
 
 constexpr KvPlaneBytes layer_kv_bytes(kv::Format fmt, int tokens,
                                       const ModelConfig& cfg) noexcept {
-    if (!supports_kv_format(fmt) || tokens <= 0) return {};
+    if (!kv::is_supported_format(fmt) || tokens <= 0) return {};
     return {
         kernels::attn::gqa_k_bytes(fmt, tokens, cfg.kv_heads, cfg.head_dim),
         kernels::attn::gqa_v_bytes(fmt, tokens, cfg.kv_heads, cfg.head_dim),
@@ -95,30 +86,10 @@ constexpr KvPlaneBytes layer_kv_bytes(kv::Format fmt, int tokens,
 
 constexpr std::size_t total_kv_bytes(kv::Format fmt, int max_ctx_tokens,
                                      const ModelConfig& cfg) noexcept {
-    if (!supports_kv_format(fmt) || max_ctx_tokens <= 0) return 0;
+    if (!kv::is_supported_format(fmt) || max_ctx_tokens <= 0) return 0;
     const KvPlaneBytes pb = layer_kv_bytes(fmt, max_ctx_tokens, cfg);
     return static_cast<std::size_t>(full_layer_count(cfg)) * pb.total() +
            kv::fixed_bytes(fmt, cfg);
-}
-
-constexpr std::size_t gdn_conv_elems(const ModelConfig& cfg) noexcept {
-    const int kh = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
-    const int vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
-    const int hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
-    const int ck = cfg.gdn_conv_k > 0 ? cfg.gdn_conv_k : k_gdn_conv_k;
-    return static_cast<std::size_t>(ck - 1) * static_cast<std::size_t>(2 * kh * hd + vh * hd);
-}
-
-constexpr std::size_t gdn_rec_elems(const ModelConfig& cfg) noexcept {
-    const int vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
-    const int hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
-    return static_cast<std::size_t>(vh) * static_cast<std::size_t>(hd) *
-           static_cast<std::size_t>(hd);
-}
-
-constexpr std::size_t gdn_state_bytes(const ModelConfig& cfg) noexcept {
-    return static_cast<std::size_t>(gdn_layer_count(cfg)) *
-           (gdn_conv_elems(cfg) + gdn_rec_elems(cfg)) * sizeof(float);
 }
 
 struct FixedArenaLayout {
@@ -233,5 +204,53 @@ std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
                                       int max_pages_per_slot = 1) noexcept;
 std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
                                            int num_taps = 0) noexcept;
+
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_second_slot | mem::k_warm_topk_verify | mem::k_warm_dense_decode |
+    mem::k_warm_seal_after;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    mem::WarmFlags flags = k_base_warm_flags;
+    if (in.fast_head) flags |= mem::k_warm_fast_head;
+    if (in.record_taps) flags |= mem::k_warm_record_taps;
+    if (in.use_trees) flags |= mem::k_warm_trees;
+    int extra_verify_solo = 0;
+    int extra_verify_solo_gpu_embed = 0;
+    if (in.has_drafter) {
+        const int per_verify = in.record_taps ? (in.fast_head ? 5 : 2) : (in.fast_head ? 3 : 1);
+        int unbucketed_linear_widths = 0;
+        for (int rows = 2; rows <= k_max_decode_m; ++rows) {
+            bool in_verify_buckets = false;
+            for (int vb : mem::k_verify_bucket_rows) {
+                if (vb == rows) {
+                    in_verify_buckets = true;
+                    break;
+                }
+            }
+            if (!in_verify_buckets) ++unbucketed_linear_widths;
+        }
+        extra_verify_solo += unbucketed_linear_widths * per_verify;
+        const int heads = in.fast_head ? 3 : 1;
+        int wide_solo = 0;
+        for (std::uint8_t br : k_step_row_buckets) {
+            const int rows = static_cast<int>(br);
+            if (rows > k_max_decode_m) {
+                wide_solo += (rows <= mem::k_max_pruned_batch_rows) ? heads : 1;
+            }
+        }
+        const int tree_solo = in.use_trees ? (2 * (in.fast_head ? 5 : 1)) : 0;
+        const int linear_solo = (k_max_decode_m - 1) * heads;
+        extra_verify_solo_gpu_embed += tree_solo + linear_solo + wide_solo;
+    }
+    mem::WarmGraphProfile profile{
+        .flags = flags,
+        .max_decode_m = k_max_decode_m,
+        .extra_verify_solo_graphs = extra_verify_solo,
+        .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
+        .solo_requires_unsealed_kv = true,
+    };
+    mem::set_step_row_buckets(profile, k_step_row_buckets);
+    return profile;
+}
 
 }  // namespace seppia::models::qwen35

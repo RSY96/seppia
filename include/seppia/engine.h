@@ -83,6 +83,7 @@ struct GenerateStats {
     double ttft_s = 0.0;
     double queue_wait_s = 0.0;
     int spec_rounds = 0;
+    int spec_plain_rounds = 0;
     int spec_draft_tokens = 0;
     int spec_accepted_tokens = 0;
     ReuseMode reuse = ReuseMode::none;
@@ -229,6 +230,7 @@ struct LiveStats {
     std::size_t kv_bytes = 0;
     std::size_t kv_vmm_committed_bytes = 0;
     std::size_t kv_vmm_reserved_bytes = 0;
+    std::size_t kv_vmm_reservoir_bytes = 0;
     int kv_mapped_pages = 0;
     int kv_reserved_pages = 0;
     bool kv_resident_active = false;

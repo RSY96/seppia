@@ -1,15 +1,18 @@
 #pragma once
 
 #include "core/math.h"
+#include "mem/graph_cost.h"
 #include "nn/batch.h"
 #include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/dense/dense.h"
 #include "seppia/gpu_facts.h"
 #include "nn/dispatch.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
+#include "spec/round.h"
 #include "weights/io/wire_type.h"
 
 #include <algorithm>
@@ -80,7 +83,7 @@ inline constexpr std::size_t k_ple_ring_default_cap_bytes = std::size_t{32} << 2
 inline constexpr std::size_t k_ple_ring_max_cap_bytes = std::size_t{128} << 20;
 inline constexpr std::size_t k_ple_ring_align_bytes = 256;
 inline constexpr int k_ple_async_min_tokens = 256;
-inline constexpr std::size_t k_qwen4_base_pinned_ram_bytes = std::size_t{64} << 20;
+inline constexpr std::size_t k_qwen4_base_pinned_ram_bytes = std::size_t{192} << 20;
 
 constexpr bool needs_ple_staging_ring(bool has_ple, bool ple_uva_active,
                                       int prefill_chunk_tokens) noexcept {
@@ -164,40 +167,6 @@ constexpr int num_gdn_layers(const ModelConfig& cfg) noexcept {
     return cfg.num_layers - num_full_layers(cfg);
 }
 
-inline constexpr std::string_view k_supported_kv_formats =
-    "bf16, fp8, int8, seal4, seal42, seal3, seal2";
-
-constexpr std::optional<kv::Format> resolve_kv_format(kv::Format requested) noexcept {
-    switch (requested) {
-        case kv::Format::bf16:
-        case kv::Format::fp8:
-        case kv::Format::int8:
-        case kv::Format::seal4:
-        case kv::Format::seal42:
-        case kv::Format::seal3:
-        case kv::Format::seal2:
-            return requested;
-        case kv::Format::k8v4:
-        case kv::Format::int4:
-        case kv::Format::fp4:
-        case kv::Format::tq4:
-        case kv::Format::tq3:
-            return std::nullopt;
-    }
-    return std::nullopt;
-}
-
-constexpr bool is_supported_kv_format(kv::Format fmt) noexcept {
-    return resolve_kv_format(fmt).has_value();
-}
-
-inline kv::Format require_kv_format(kv::Format requested) {
-    if (const auto ok = resolve_kv_format(requested); ok.has_value()) return *ok;
-    throw std::invalid_argument(
-        "qwen4: unsupported KV format '" + std::string(kv::name_of(requested)) +
-        "' (supported: " + std::string(k_supported_kv_formats) + ")");
-}
-
 struct KvLayerBytes {
     std::size_t k = 0;
     std::size_t v = 0;
@@ -217,7 +186,7 @@ constexpr std::size_t qsa_pool_bytes_per_token(const ModelConfig& cfg) noexcept 
 
 constexpr KvLayerBytes single_layer_kv_bytes(kv::Format fmt, int tokens,
                                              const ModelConfig& cfg) noexcept {
-    if (!is_supported_kv_format(fmt) || tokens <= 0) return {};
+    if (!kv::is_supported_format(fmt) || tokens <= 0) return {};
     const int ratio =
         cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
     const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
@@ -230,31 +199,10 @@ constexpr KvLayerBytes single_layer_kv_bytes(kv::Format fmt, int tokens,
 
 constexpr std::size_t kv_cache_bytes(kv::Format fmt, int max_ctx_tokens,
                                      const ModelConfig& cfg) noexcept {
-    if (!is_supported_kv_format(fmt) || max_ctx_tokens <= 0) return 0;
+    if (!kv::is_supported_format(fmt) || max_ctx_tokens <= 0) return 0;
     const KvLayerBytes lb = single_layer_kv_bytes(fmt, max_ctx_tokens, cfg);
     return static_cast<std::size_t>(num_full_layers(cfg)) * (lb.k + lb.v + lb.aux) +
            kv::fixed_bytes(fmt, cfg);
-}
-
-constexpr std::size_t gdn_conv_layer_elems(const ModelConfig& cfg) noexcept {
-    const int kh = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
-    const int vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
-    const int hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
-    const int ck = cfg.gdn_conv_k > 0 ? cfg.gdn_conv_k : k_gdn_conv_k;
-    const std::size_t qkv_dim = static_cast<std::size_t>(2 * kh * hd + vh * hd);
-    return static_cast<std::size_t>(ck - 1) * qkv_dim;
-}
-
-constexpr std::size_t gdn_rec_layer_elems(const ModelConfig& cfg) noexcept {
-    const int vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
-    const int hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
-    return static_cast<std::size_t>(vh) * static_cast<std::size_t>(hd) *
-           static_cast<std::size_t>(hd);
-}
-
-constexpr std::size_t gdn_state_bytes(const ModelConfig& cfg) noexcept {
-    const std::size_t layers = static_cast<std::size_t>(num_gdn_layers(cfg));
-    return layers * (gdn_conv_layer_elems(cfg) + gdn_rec_layer_elems(cfg)) * sizeof(float);
 }
 
 constexpr std::size_t qsa_index_bytes(int max_ctx_tokens, const ModelConfig& cfg) noexcept {
@@ -476,9 +424,23 @@ constexpr bool valid_solo_commit(int live_rows, int keep_rows) noexcept {
     return keep_rows > 0 && keep_rows <= live_rows && live_rows <= k_max_step_rows;
 }
 
+inline constexpr int k_fp8_decode_strip_m = seppia::kernels::dense::k_fp8_decode_strip_m;
+
 constexpr bool should_chunk_fp8_decode_a16(bool is_prefill, bool is_fp8, int rows,
-                                           int fp8_a16_max_m) noexcept {
+                                           int fp8_a16_max_m = k_fp8_decode_strip_m) noexcept {
     return !is_prefill && is_fp8 && rows > fp8_a16_max_m && rows <= k_max_step_rows;
+}
+
+constexpr int decode_linear_chunk_rows(bool is_prefill, weights::QuantFormat fmt,
+                                       int rows) noexcept {
+    if (is_prefill || rows <= 0 || rows > k_max_step_rows) return 0;
+    if (fmt == weights::QuantFormat::fp8 && rows > k_fp8_decode_strip_m) {
+        return k_fp8_decode_strip_m;
+    }
+    if (rows > seppia::kernels::dense::k_max_batch_decode_m) {
+        return seppia::kernels::dense::k_max_batch_decode_m;
+    }
+    return 0;
 }
 
 struct MropeImageSpan {
@@ -528,6 +490,15 @@ inline MropePositions build_mrope_positions(int start_pos, int total_tokens, int
     return out;
 }
 
+inline constexpr std::size_t k_decode_scratch_bf16_hidden_vecs = 176u;
+
+constexpr std::size_t decode_scratch_row_bytes(const ModelConfig& cfg) noexcept {
+    const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    const std::size_t logits_row =
+        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+    return logits_row + hidden * k_decode_scratch_bf16_hidden_vecs * sizeof(uint16_t);
+}
+
 std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
                                       int max_pages_per_slot = 1) noexcept;
 std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
@@ -553,11 +524,127 @@ constexpr bool supports_device_drafts(bool embed_on_host, bool has_ple, bool ple
     return !embed_on_host && (!has_ple || ple_uva);
 }
 
+struct SoloVerifyModeInput {
+    bool supports_tree = false;
+    bool fast_greedy = false;
+    bool fast_topk = false;
+    bool dense_tree = false;
+    bool sealed_kv_wide_ready = false;
+    int pos = 0;
+    int indexer_compress_ratio = k_idx_compress;
+    bool wants_sparse_qsa = false;
+};
+
+constexpr spec::VerifyMode plan_solo_verify_mode(const SoloVerifyModeInput& in) noexcept {
+    spec::VerifyCaps caps = spec::VerifyCaps::none;
+    if (in.supports_tree) {
+        if (in.fast_greedy) caps = caps | spec::VerifyCaps::tree_greedy;
+        if (in.fast_topk) caps = caps | spec::VerifyCaps::tree_topk;
+        if (in.dense_tree) caps = caps | spec::VerifyCaps::tree_dense;
+        if (in.fast_greedy || in.fast_topk) caps = caps | spec::VerifyCaps::solo_mega_graph;
+    }
+    if (in.fast_greedy || in.fast_topk) {
+        caps = caps | spec::VerifyCaps::wide_linear_verify | spec::VerifyCaps::cascade_two_pass;
+        if (in.fast_topk) caps = caps | spec::VerifyCaps::wide_sampled;
+        if (in.sealed_kv_wide_ready) caps = caps | spec::VerifyCaps::sealed_kv_wide;
+    }
+    bool allow_branch = in.supports_tree;
+    if (allow_branch && in.wants_sparse_qsa) {
+        const int ratio =
+            in.indexer_compress_ratio > 0 ? in.indexer_compress_ratio : k_idx_compress;
+        if (ratio > 1) {
+            const int rem = ratio - (in.pos >= 0 ? (in.pos % ratio) : 0);
+            if (rem <= k_max_decode_m) allow_branch = false;
+        }
+    }
+    return spec::VerifyMode{.caps = caps, .allow_branching_tree = allow_branch};
+}
+
 constexpr bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int eff_sms) noexcept {
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         return tokens > 32 || ((w.rows + 15) / 16) >= eff_sms || (w.cols >> 5) < 32;
     }
     return ((w.rows + 15) / 16) >= eff_sms;
+}
+
+constexpr int balanced_chunk_count(int total, int max_chunk) noexcept {
+    if (total <= 0) return 0;
+    const int cap = max_chunk > 0 ? max_chunk : total;
+    return math::ceil_div(total, cap);
+}
+
+constexpr int balanced_chunk_size(int total, int max_chunk, int chunk_index) noexcept {
+    const int chunks = balanced_chunk_count(total, max_chunk);
+    if (chunks <= 0 || chunk_index < 0 || chunk_index >= chunks) return 0;
+    return total / chunks + (chunk_index < (total % chunks) ? 1 : 0);
+}
+
+inline constexpr int k_short_prefill_tokens = 16;
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_second_slot | mem::k_warm_topk_verify | mem::k_warm_dense_decode |
+    mem::k_warm_seal_after;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    mem::WarmFlags flags = k_base_warm_flags;
+    if (in.fast_head) flags |= mem::k_warm_fast_head;
+    if (in.record_taps) flags |= mem::k_warm_record_taps;
+    if (in.use_trees) flags |= mem::k_warm_trees;
+    int extra_solo = 0;
+    int extra_verify_solo = 0;
+    if (in.has_sparse_attn) {
+        const int head_variants = in.fast_head ? 3 : 1;
+        extra_solo += head_variants;
+        extra_solo += in.record_taps ? (in.fast_head ? 6 : 2) : head_variants;
+    }
+    if (!in.staged_ple) {
+        extra_solo += 1 + (in.has_sparse_attn ? 1 : 0);
+        for (std::uint8_t br : k_step_row_buckets) {
+            const int rows = static_cast<int>(br);
+            if (rows > 1 && rows <= k_short_prefill_tokens) ++extra_verify_solo;
+        }
+    }
+    if (in.has_drafter) {
+        const int sparse_mult = in.has_sparse_attn ? 2 : 1;
+        const int ple_slot_mult = in.staged_ple ? 2 : 1;
+        int wide_step_graphs = 0;
+        if (in.fast_head) {
+            for (std::uint8_t br : k_step_row_buckets) {
+                const int rows = static_cast<int>(br);
+                if (rows > k_max_decode_m) {
+                    wide_step_graphs += (rows <= mem::k_max_pruned_batch_rows) ? 2 : 1;
+                }
+            }
+            wide_step_graphs *= sparse_mult;
+        }
+        const int solo_verify =
+            in.use_trees
+                ? (2 * (in.fast_head ? 5 : 1) * ple_slot_mult * sparse_mult)
+                : ((k_max_decode_m - 1) * (in.fast_head ? 3 : 1) * sparse_mult);
+        extra_verify_solo += solo_verify + wide_step_graphs;
+    }
+    if (in.has_sparse_attn) {
+        int sparse_verify_widths = 0;
+        int prev_bucket = 0;
+        for (int rows : mem::k_verify_bucket_rows) {
+            if (rows <= 1 || rows > k_max_decode_m) continue;
+            const int bucket = static_cast<int>(pick_step_row_bucket(rows));
+            if (bucket != prev_bucket) {
+                ++sparse_verify_widths;
+                prev_bucket = bucket;
+            }
+        }
+        const int per_verify =
+            in.record_taps ? (in.fast_head ? 5 : 2) : (in.fast_head ? 3 : 1);
+        extra_verify_solo += sparse_verify_widths * per_verify;
+    }
+    mem::WarmGraphProfile profile{
+        .flags = flags,
+        .max_decode_m = k_max_decode_m,
+        .extra_solo_graphs = extra_solo,
+        .extra_verify_solo_graphs = extra_verify_solo,
+    };
+    mem::set_step_row_buckets(profile, k_step_row_buckets);
+    return profile;
 }
 
 }  // namespace seppia::models::qwen4

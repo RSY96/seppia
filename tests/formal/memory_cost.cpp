@@ -101,7 +101,9 @@ int main() {
     __CPROVER_havoc_object(&flag3);
 
     seppia::mem::DeviceCapacityInput dci{};
-    dci.reported_free_bytes = a;
+    dci.cuda_free_bytes = a;
+    dci.nvml_free_bytes = c;
+    dci.has_nvml_free = flag3;
     dci.total_bytes = b;
     dci.owned_bytes = c;
     dci.nvml_process_usage_bytes = d;
@@ -110,11 +112,15 @@ int main() {
     dci.has_external_baseline = flag1;
     dci.graph_pool_reserved_bytes = d & static_cast<std::size_t>(0xFFFFFFFFu);
     dci.default_mempool_reserved_bytes = e & static_cast<std::size_t>(0xFFFFFFFFu);
+    dci.is_wddm = flag1;
     dci.is_unified_memory = flag2;
     dci.host_total_ram_bytes = c;
+    const std::size_t dci_reported = seppia::mem::physical_free_vram_bytes(
+        dci.cuda_free_bytes, dci.nvml_free_bytes, dci.has_nvml_free, dci.is_wddm,
+        dci.is_unified_memory);
     const seppia::mem::DeviceCapacity dc = seppia::mem::observe_device_capacity(dci);
-    __CPROVER_assert(dc.free_bytes <= dci.reported_free_bytes,
-                     "observe_device_capacity never exceeds reported_free_bytes");
+    __CPROVER_assert(dc.free_bytes <= dci_reported,
+                     "observe_device_capacity never exceeds physical_free_vram_bytes");
     __CPROVER_assert(dc.free_bytes <= seppia::mem::sat_sub(dc.cap_bytes, dci.owned_bytes),
                      "observe_device_capacity respects cap minus owned_bytes");
     __CPROVER_assert(!dci.has_nvml_process_usage ||
@@ -131,9 +137,9 @@ int main() {
                      "observe_device_capacity accounted_used_bytes lower-bounds owned and NVML usage");
     const bool discrete_no_nvml_valid =
         !dci.has_nvml_process_usage && !dci.is_unified_memory &&
-        dci.reported_free_bytes <= dci.total_bytes &&
-        dci.owned_bytes <= dci.total_bytes - dci.reported_free_bytes;
-    __CPROVER_assert(!discrete_no_nvml_valid || dc.free_bytes == dci.reported_free_bytes,
+        dci_reported <= dci.total_bytes &&
+        dci.owned_bytes <= dci.total_bytes - dci_reported;
+    __CPROVER_assert(!discrete_no_nvml_valid || dc.free_bytes == dci_reported,
                      "observe_device_capacity never double-subtracts pool reservations from free");
 
     seppia::mem::VramProbeInput vp{};
@@ -148,10 +154,12 @@ int main() {
     vp.has_explicit_reserve = flag3;
     vp.user_vram_budget_bytes = c;
     vp.process_used_bytes = d;
+    const std::size_t vp_physical = seppia::mem::physical_free_vram_bytes(
+        vp.cuda_free_bytes, vp.nvml_free_bytes, vp.has_nvml_free, vp.is_wddm,
+        vp.is_unified_memory);
     const seppia::mem::VramHeadroom vh = seppia::mem::plan_headroom(vp);
-    __CPROVER_assert(vh.free_bytes <= a && (!flag0 || vh.free_bytes <= b) &&
-                         (!flag2 || vh.free_bytes <= d),
-                     "plan_headroom free_bytes bounds cuda, nvml, and UMA host memory");
+    __CPROVER_assert(vh.free_bytes <= vp_physical && (!flag2 || vh.free_bytes <= d),
+                     "plan_headroom free_bytes bounds physical free and UMA host memory");
     __CPROVER_assert(vh.startup_floor_bytes >= vh.steady_floor_bytes &&
                          (!flag3 || (vh.steady_floor_bytes == e && vh.startup_floor_bytes == e)),
                      "plan_headroom honors explicit_reserve and startup_floor >= steady_floor");
@@ -496,10 +504,12 @@ int main() {
     winner.ctx_tokens = static_cast<int>(a & static_cast<std::size_t>(0xFFFF));
     winner.profile_order = b & static_cast<std::size_t>(0xF);
     winner.protected_work[0] = static_cast<int>(c & static_cast<std::size_t>(0xFF));
+    winner.protected_work[3] = static_cast<int>(d & static_cast<std::size_t>(0xFF));
+    winner.uses_kv_resident = flag3;
     winner.is_fully_resident = flag1;
     winner.tier_order = d & static_cast<std::size_t>(0x7);
     winner.has_pinned_host_table = flag2;
-    winner.uses_kv_resident = flag3;
+    winner.allows_direct_dispatch = ((a >> 24) & static_cast<std::size_t>(1)) != 0;
     winner.working_set_order = b & static_cast<std::size_t>(0x7);
     winner.resident_experts = e & static_cast<std::size_t>(0xFF);
     winner.min_cached_slots = static_cast<int>(a & static_cast<std::size_t>(0xFF));
@@ -512,12 +522,12 @@ int main() {
     ub.max_ctx_tokens = static_cast<int>(b & static_cast<std::size_t>(0xFFFF));
     ub.min_profile_order = c & static_cast<std::size_t>(0xF);
     ub.can_beat_protected_work = flag1;
-    ub.loses_protected_work = false;
+    ub.must_use_kv_resident = !flag2 && flag3;
     ub.can_be_fully_resident = flag2;
     ub.min_tier_order = base_tier;
     ub.can_promote_direct_elastic_gpu = flag0;
     ub.can_have_pinned_host_table = flag3;
-    ub.must_use_kv_resident = !flag2 && flag3;
+    ub.can_allow_direct_dispatch = ((b >> 24) & static_cast<std::size_t>(1)) != 0;
     ub.min_working_set_order = e & static_cast<std::size_t>(0x7);
     ub.max_resident_experts = total_ex;
     ub.max_min_cached_slots = static_cast<int>(d & static_cast<std::size_t>(0xFF));
@@ -532,10 +542,14 @@ int main() {
     cand.profile_order = ub.min_profile_order + (a & static_cast<std::size_t>(0x3));
     cand.protected_work[0] =
         ub.can_beat_protected_work ? winner.protected_work[0] + 1 : winner.protected_work[0];
+    cand.protected_work[3] =
+        ub.can_beat_protected_work ? winner.protected_work[3] + 1 : winner.protected_work[3];
+    cand.uses_kv_resident = ub.must_use_kv_resident || !flag0;
     cand.is_fully_resident = ub.can_be_fully_resident && (res_ex == total_ex);
     cand.tier_order = eff_tier;
     cand.has_pinned_host_table = ub.can_have_pinned_host_table && flag1;
-    cand.uses_kv_resident = ub.must_use_kv_resident || !flag0;
+    cand.allows_direct_dispatch =
+        ub.can_allow_direct_dispatch && (((c >> 24) & static_cast<std::size_t>(1)) != 0);
     cand.working_set_order = ub.min_working_set_order + (b & static_cast<std::size_t>(0x3));
     cand.resident_experts = res_ex;
     cand.min_cached_slots =
@@ -548,6 +562,69 @@ int main() {
     __CPROVER_assert(seppia::mem::compare_choice_rank(cand, winner) < 0 ||
                          seppia::mem::can_outrank(ub, winner),
                      "can_outrank is sound over all bounded candidates including >= 85% tier promotion");
+
+    seppia::mem::ChoiceRank dual_off_winner{};
+    dual_off_winner.ctx_tokens = 1048576;
+    dual_off_winner.profile_order = 0;
+    dual_off_winner.protected_work[0] = 4096;
+    dual_off_winner.protected_work[1] = 1;
+    dual_off_winner.protected_work[2] = 2;
+    dual_off_winner.protected_work[3] = 48;
+    dual_off_winner.is_fully_resident = true;
+    dual_off_winner.tier_order = 1;
+    dual_off_winner.has_pinned_host_table = true;
+    dual_off_winner.allows_direct_dispatch = false;
+    dual_off_winner.working_set_order = 0;
+    dual_off_winner.active_slots = 4;
+    dual_off_winner.upgrade_order = 0;
+    dual_off_winner.checkpoint_slots = 2;
+    seppia::mem::ChoiceRank dual_on_cand = dual_off_winner;
+    dual_on_cand.allows_direct_dispatch = true;
+    dual_on_cand.working_set_order = 1;
+    dual_on_cand.active_slots = 2;
+    dual_on_cand.upgrade_order = 2;
+    dual_on_cand.checkpoint_slots = 1;
+    __CPROVER_assert(seppia::mem::compare_choice_rank(dual_on_cand, dual_off_winner) > 0,
+                     "allows_direct_dispatch outranks working_set_order, active_slots, upgrade_order, and checkpoint_slots");
+    seppia::mem::ChoiceUpperBound dual_on_ub{};
+    dual_on_ub.max_ctx_tokens = 1048576;
+    dual_on_ub.min_profile_order = 0;
+    dual_on_ub.can_beat_protected_work = false;
+    dual_on_ub.must_use_kv_resident = false;
+    dual_on_ub.can_be_fully_resident = true;
+    dual_on_ub.min_tier_order = 1;
+    dual_on_ub.can_have_pinned_host_table = true;
+    dual_on_ub.can_allow_direct_dispatch = true;
+    dual_on_ub.min_working_set_order = 2;
+    dual_on_ub.max_active_slots = 2;
+    dual_on_ub.min_upgrade_order = 2;
+    dual_on_ub.max_checkpoint_slots = 1;
+    __CPROVER_assert(seppia::mem::can_outrank(dual_on_ub, dual_off_winner),
+                     "can_outrank never prunes direct-dispatch-ready candidate against non-direct winner with more active slots");
+
+    seppia::mem::ChoiceRank kv_res_winner{};
+    kv_res_winner.ctx_tokens = 1048576;
+    kv_res_winner.profile_order = 0;
+    kv_res_winner.protected_work[0] = 4096;
+    kv_res_winner.protected_work[1] = 4;
+    kv_res_winner.protected_work[2] = 1;
+    kv_res_winner.protected_work[3] = 128;
+    kv_res_winner.uses_kv_resident = true;
+    kv_res_winner.is_fully_resident = true;
+    seppia::mem::ChoiceRank vmm_cand = kv_res_winner;
+    vmm_cand.uses_kv_resident = false;
+    vmm_cand.protected_work[3] = 64;
+    vmm_cand.is_fully_resident = false;
+    __CPROVER_assert(seppia::mem::compare_choice_rank(vmm_cand, kv_res_winner) > 0,
+                     "!uses_kv_resident outranks kv_resident above verify/neural/residency");
+    seppia::mem::ChoiceUpperBound vmm_ub{};
+    vmm_ub.max_ctx_tokens = 1048576;
+    vmm_ub.min_profile_order = 0;
+    vmm_ub.can_beat_protected_work = false;
+    vmm_ub.must_use_kv_resident = false;
+    vmm_ub.can_be_fully_resident = false;
+    __CPROVER_assert(seppia::mem::can_outrank(vmm_ub, kv_res_winner),
+                     "can_outrank never prunes non-kv_resident candidate against kv_resident winner");
 
     seppia::mem::ChoiceRank hybrid_winner{};
     hybrid_winner.ctx_tokens = 65536;

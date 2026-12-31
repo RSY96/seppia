@@ -202,7 +202,7 @@ class Qwen4Verify final : public models::ModelVerify {
                                                                tree_top_k),
             .has_exl3_topk = (tree_top_k == 1) && exl3_greedy,
         };
-        const bool tree_kv_ok = is_supported_kv_format(st.kv.format);
+        const bool tree_kv_ok = kv::is_supported_format(st.kv.format);
         const bool tree_ple_ok =
             !st.has_ple || ple_uva ||
             (static_cast<bool>(st.ple_copy_stream) && st.has_ple_staging_ring());
@@ -219,33 +219,19 @@ class Qwen4Verify final : public models::ModelVerify {
             perf::state().note("tree_verify_disabled", reason);
         }
 
-        spec::VerifyCaps caps = spec::VerifyCaps::none;
-        if (supports_tree) {
-            if (fast_greedy) caps = caps | spec::VerifyCaps::tree_greedy;
-            if (fast_topk) caps = caps | spec::VerifyCaps::tree_topk;
-            if (dense_tree) caps = caps | spec::VerifyCaps::tree_dense;
-            if (fast_greedy || fast_topk) caps = caps | spec::VerifyCaps::solo_mega_graph;
-        }
-        if (fast_greedy || fast_topk) {
-            caps = caps | spec::VerifyCaps::wide_linear_verify | spec::VerifyCaps::cascade_two_pass;
-            if (fast_topk) caps = caps | spec::VerifyCaps::wide_sampled;
-            if (!kv::is_sealed(st.kv.format) || st.kv.num_layers == 0 ||
-                (rt_.slot0_block_table() != nullptr && st.has_solo_stash(st.gdn_stash_max_rows))) {
-                caps = caps | spec::VerifyCaps::sealed_kv_wide;
-            }
-        }
-
-        bool allow_branch = supports_tree;
-        if (allow_branch) {
-            const int ratio = rt_.model_.indexer_compress_ratio > 0
-                                  ? rt_.model_.indexer_compress_ratio
-                                  : k_idx_compress;
-            if (ratio > 1 && rt_.wants_sparse_qsa(pos + k_max_decode_m)) {
-                const int rem = ratio - (pos % ratio);
-                if (rem <= k_max_decode_m) allow_branch = false;
-            }
-        }
-        return spec::VerifyMode{.caps = caps, .allow_branching_tree = allow_branch};
+        const bool sealed_kv_wide_ready =
+            !kv::is_sealed(st.kv.format) || st.kv.num_layers == 0 ||
+            (rt_.slot0_block_table() != nullptr && st.has_solo_stash(st.gdn_stash_max_rows));
+        return plan_solo_verify_mode(SoloVerifyModeInput{
+            .supports_tree = supports_tree,
+            .fast_greedy = fast_greedy,
+            .fast_topk = fast_topk,
+            .dense_tree = dense_tree,
+            .sealed_kv_wide_ready = sealed_kv_wide_ready,
+            .pos = pos,
+            .indexer_compress_ratio = rt_.model_.indexer_compress_ratio,
+            .wants_sparse_qsa = rt_.wants_sparse_qsa(pos + k_max_decode_m),
+        });
     }
 
     spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
@@ -680,8 +666,7 @@ class Qwen4Verify final : public models::ModelVerify {
             rt.commit_solo_non_gdn_deferred(sc.keep_rows, sc.round_pos, is_tree,
                                             sc.record_taps && rt.num_taps_ > 0, stream);
             if (last_solo_seal_wide_) {
-                static_assert(k_max_step_rows <=
-                              kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+                static_assert(k_max_step_rows <= kv::k_seal_max_commit_rows);
                 upload_flush_staged(st, st.host_flush_gdn_accepted_pinned,
                                     st.dev_flush_gdn_accepted, sc.keep_rows, stream);
                 spec::commit_gqa_batch(
@@ -803,7 +788,10 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         (slot0_block_table() != nullptr && state_->has_solo_stash(state_->gdn_stash_max_rows));
     int max_wide_rows = k_max_decode_m;
     if (seal_wide_ready) {
-        const int raw_wide_cap = std::min(state_->gdn_stash_max_rows, k_max_step_rows);
+        int raw_wide_cap = std::min(state_->gdn_stash_max_rows, k_max_step_rows);
+        if (kv::is_sealed(state_->kv.format) && state_->kv.num_layers > 0) {
+            raw_wide_cap = std::min(raw_wide_cap, kv::k_seal_max_exact_verify_rows);
+        }
         for (uint8_t br : k_step_row_buckets) {
             if (static_cast<int>(br) <= raw_wide_cap) max_wide_rows = static_cast<int>(br);
         }

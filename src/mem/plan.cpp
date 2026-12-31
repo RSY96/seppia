@@ -202,7 +202,7 @@ SpillModeDecision resolve_pre_spill_mode(const DeviceSnapshot& primary, const Ho
     } else if (host.usable_physical_cores < 4) {
         ineligible = "host has fewer than 4 usable physical CPU cores (" +
                      std::to_string(host.usable_physical_cores) + ")";
-    } else if (request.has_dynamic_moe_lora) {
+    } else if (request.has_dynamic_moe_lora || footprint.has_moe_lora) {
         ineligible = "dynamic MoE LoRA is active";
     }
     if (ineligible.empty()) {
@@ -259,9 +259,11 @@ Snapshot observe_snapshot(std::span<const DeviceSnapshot> devices, const HostSna
     std::size_t commit_bytes = mem.commit_available_bytes;
     std::size_t shared_floor_bytes = 0;
     for (const DeviceSnapshot& device : devices) {
-        const std::size_t free_bytes =
-            device.has_nvml_free ? std::min(device.cuda_free_bytes, device.nvml_free_bytes)
-                                 : device.cuda_free_bytes;
+        const std::size_t free_bytes = std::min(
+            physical_free_vram_bytes(device.cuda_free_bytes, device.nvml_free_bytes,
+                                     device.has_nvml_free, device.is_wddm,
+                                     device.is_unified_memory),
+            device.total_vram_bytes);
         const std::size_t occupied_bytes = device.total_vram_bytes - free_bytes;
         std::size_t reclaim_bytes =
             std::min(occupied_bytes, find_reclaim_bytes(request, device.device_id));
@@ -346,11 +348,17 @@ std::size_t kv_resident_host_bytes_for(const KvFormatFootprint& layout, int rese
     return mul(total_slabs, slab_pin);
 }
 
+enum class PoolFitMode : std::uint8_t {
+    full = 0,
+    prepare_only = 1,
+    no_auto_expand = 2,
+};
+
 template <class AcceptsFn>
 PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                            PoolGeometry base_geom, int seal_tail_if_ckpt,
                            bool grow_initial_with_tail, int prefill_chunk_tokens,
-                           AcceptsFn&& accepts, bool prepare_only) {
+                           AcceptsFn&& accepts, PoolFitMode mode) {
     if (limits.max_slots < 1 || limits.max_slots > 64 || limits.checkpoint_slots < 0 ||
         limits.target_active_slots < 1 || limits.target_checkpoint_slots < 0 ||
         limits.max_neural_slots < 0 || limits.max_suffix_slots < 0 ||
@@ -381,7 +389,10 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
     const int checkpoint_cap = std::min(limits.checkpoint_slots, limits.target_checkpoint_slots);
 
     const auto maximize = [&](int PoolConfig::*field, int cap) {
-        if (cap <= pool.*field) return;
+        const int min_count = (field == &PoolConfig::max_spec_verify_rows)
+                                  ? std::max(pool.*field + 1, 2)
+                                  : (pool.*field + 1);
+        if (cap < min_count) return;
         const auto build_candidate = [&](int count) {
             PoolConfig next = pool;
             next.*field = count;
@@ -390,22 +401,23 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                                                       grow_initial_with_tail);
                 if (next.kv.reserved_pages <= 0) throw std::overflow_error("KV tail overflow");
             } else if (field == &PoolConfig::max_spec_verify_rows) {
-                next.*field = floor_verify_bucket_rows(count);
-                if (next.*field > 0) {
+                const int bucketed = floor_verify_bucket_rows(count);
+                next.*field = bucketed >= 2 ? bucketed : 0;
+                if (next.*field >= 2) {
                     if (max_neural_slots > 0) next.neural_slots = std::max(next.neural_slots, 1);
                     else next.suffix_slots = std::max(next.suffix_slots, 1);
                 }
             }
             return next;
         };
-        const Interval span{pool.*field + 1, cap, true};
+        const Interval span{min_count, cap, true};
         const auto fits_cand = [&](int count) { return accepts(build_candidate(count)); };
         const auto best = largest_fitting({&span, 1}, fits_cand);
         if (best) pool = build_candidate(*best);
     };
 
     const auto fit_draft_slots = [&] {
-        const int slot_cap = pool.max_spec_verify_rows > 0 ? pool.max_slots : 1;
+        const int slot_cap = pool.max_spec_verify_rows >= 2 ? pool.max_slots : 1;
         maximize(&PoolConfig::neural_slots, std::min(max_neural_slots, slot_cap));
         maximize(&PoolConfig::suffix_slots, std::min(max_suffix_slots, slot_cap));
     };
@@ -417,22 +429,31 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         if (effective_cap > 1) maximize(&PoolConfig::max_spec_verify_rows, effective_cap);
     };
 
-    if (limits.auto_expand_slots) {
-        maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
-        maximize(&PoolConfig::max_slots, active_cap);
-    } else {
-        maximize(&PoolConfig::max_slots, active_cap);
-        maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
-    }
+    const bool protect_checkpoint = limits.checkpoint_slots_explicit || active_cap > 1;
     const int initial_verify_cap = limits.auto_expand_slots
                                        ? std::min(max_verify_rows, k_initial_auto_expand_verify_rows)
                                        : max_verify_rows;
-    fit_verify_rows(initial_verify_cap);
-    fit_draft_slots();
-    if (prepare_only) return pool;
     if (limits.auto_expand_slots) {
+        if (protect_checkpoint) {
+            maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+        }
+        fit_verify_rows(initial_verify_cap);
+        maximize(&PoolConfig::max_slots, active_cap);
+    } else {
+        maximize(&PoolConfig::max_slots, active_cap);
+        if (protect_checkpoint) {
+            maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+        }
+        fit_verify_rows(initial_verify_cap);
+    }
+    fit_draft_slots();
+    if (mode == PoolFitMode::prepare_only) return pool;
+    if (!protect_checkpoint) {
+        maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+    }
+    if (limits.auto_expand_slots && mode == PoolFitMode::full) {
         const int target_slots = std::min(max_slots, limits.recommended_max_slots);
-        const int draft_paired_slots = (pool.max_spec_verify_rows > 0 && max_neural_slots > 0)
+        const int draft_paired_slots = (pool.max_spec_verify_rows >= 2 && max_neural_slots > 0)
                                            ? std::min(target_slots, max_neural_slots)
                                            : 0;
         if (draft_paired_slots > pool.max_slots) {
@@ -528,6 +549,8 @@ struct Planner {
                                      bool uses_kv_resident = false) const {
         const std::size_t ple_pin_bytes =
             policy.ple_io == PleIoPreference::ram ? align_pin_bytes(footprint.aux_mmap_bytes) : 0;
+        const std::size_t vision_host_pin_bytes =
+            policy.vision == VisionMode::dynamic ? align_pin_bytes(footprint.vision_bytes) : 0;
         const std::size_t fixed_kv_pin_bytes =
             (!uses_kv_resident && footprint.supports_tier_parking &&
              request.kv_host_mode == tier::HostMode::fixed_bytes)
@@ -536,7 +559,7 @@ struct Planner {
         return sum_bytes({effective_aux_pin_bytes(),
                           policy.is_embed_host ? footprint.embed_host_bytes(host.page_bytes) : 0,
                           policy.drafter ? align_pin_bytes(policy.drafter->pinned_host_bytes) : 0,
-                          ple_pin_bytes, fixed_kv_pin_bytes});
+                          ple_pin_bytes, vision_host_pin_bytes, fixed_kv_pin_bytes});
     }
 
     bool evaluate_candidate(const PolicyVariant& policy, const ExpertPlacement& placement,
@@ -654,8 +677,10 @@ struct Planner {
              footprint.pruned_unembed_bytes, plan.dense_fp8_repack_bytes});
         const std::size_t total_weights_bytes = add(target_weights_bytes, draft_weights_bytes);
 
+        const std::size_t dynamic_vision_pin_bytes =
+            policy.vision == VisionMode::dynamic ? align_pin_bytes(footprint.vision_bytes) : 0;
         const HostLoadCost host_cost = host_load_cost(
-            effective_aux_pin_bytes(),
+            add(effective_aux_pin_bytes(), dynamic_vision_pin_bytes),
             policy.is_embed_host ? footprint.embed_host_bytes(host.page_bytes) : 0,
             draft ? align_pin_bytes(draft->pinned_host_bytes) : 0, inventory.host_bytes,
             inventory.pinned_stage_bytes, align_pin_bytes(plan.ple_host_ram_bytes),
@@ -723,6 +748,7 @@ struct Planner {
             .uses_kv_resident = uses_kv_resident,
             .has_pinned_host_table = has_pinned_host_table,
             .downgraded_host_table_mmap = downgraded_host_table_mmap,
+            .allows_direct_dispatch = true,
             .vision_order = policy.vision_order,
         };
 
@@ -773,6 +799,11 @@ struct Planner {
                 : std::size_t{0};
         const std::size_t fixed_prepare_bytes = add(park_bounce_bytes, prepare_blas_bytes);
 
+        const bool can_dual_dispatch =
+            placement.is_elastic && placement.mode == SpillMode::gpu && !placement.uses_tier &&
+            total_moe_experts > 0 && inventory.capacity.resident_experts == total_moe_experts;
+        bool allow_dual_dispatch = can_dual_dispatch;
+
         const auto score_pool = [&](const PoolConfig& pool_candidate, bool should_publish) {
             if (uses_kv_resident &&
                 resident_pages <
@@ -787,7 +818,11 @@ struct Planner {
                     ? std::min(pool_candidate.max_spec_verify_rows,
                                k_initial_auto_expand_verify_rows)
                     : pool_candidate.max_spec_verify_rows;
-            const int has_checkpoint = std::min(1, pool_candidate.checkpoint_slots);
+            const bool protect_checkpoint = !request.pool_limits ||
+                                            request.pool_limits->checkpoint_slots_explicit ||
+                                            pool_candidate.max_slots > 1;
+            const int has_checkpoint =
+                protect_checkpoint ? std::min(1, pool_candidate.checkpoint_slots) : 0;
             choice.preference.protected_work =
                 auto_expand
                     ? std::array<int, 7>{pool_candidate.prefill_chunk_tokens,
@@ -834,13 +869,17 @@ struct Planner {
             const int verify_rows =
                 std::max({pool_candidate.max_spec_verify_rows, pool_candidate.max_slots,
                           solo_verify_rows, footprint.min_verify_rows});
-            const bool dual_dispatch_graphs =
-                placement.is_elastic && placement.mode == SpillMode::gpu && !placement.uses_tier &&
-                !placement.cache_layers.empty() && total_moe_experts > 0 &&
-                inventory.capacity.resident_experts == total_moe_experts;
+            const bool keep_dual_graphs =
+                pool_candidate.kv.reserved_pages > pool_candidate.kv.initial_mapped_pages;
+            const bool dual_dispatch_graphs = allow_dual_dispatch && keep_dual_graphs;
+            choice.preference.allows_direct_dispatch =
+                !can_dual_dispatch || !keep_dual_graphs || allow_dual_dispatch;
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
-                footprint.expected_warm_graph_count, dual_dispatch_graphs);
+                footprint.warm_graphs,
+                {.dual_dispatch = dual_dispatch_graphs,
+                 .embed_on_host = policy.is_embed_host,
+                 .kv_is_sealed = kv::is_sealed(format)});
             const std::size_t dual_cap_safety_bytes =
                 (dual_dispatch_graphs && request.use_cuda_graphs &&
                  request.vram_budget_bytes.has_value())
@@ -919,6 +958,7 @@ struct Planner {
                 is_growing ? std::min(pool_candidate.kv.initial_mapped_pages, base_geom.floor_pages)
                            : pool_candidate.kv.reserved_pages;
             plan.has_spilled_experts = !inventory.capacity.is_fully_resident;
+            plan.allow_dual_dispatch = dual_dispatch_graphs;
             plan.expert_layers = inventory.layers;
             plan.selected = choice;
             plan.observed = observed;
@@ -954,38 +994,112 @@ struct Planner {
             return true;
         };
 
-        PoolConfig pool{
-            .max_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1,
-            .kv = fmt_has_checkpoints ? default_geom : base_geom,
-            .checkpoint_slots = fmt_has_checkpoints ? 1 : 0,
-            .prefill_chunk_tokens = prefill_chunk,
-        };
-        if (fixed_pool) {
-            pool = *fixed_pool;
-        } else if (request.pool_limits) {
-            PoolLimits eff_limits = *request.pool_limits;
-            if (!fmt_has_checkpoints) {
-                eff_limits.checkpoint_slots = 0;
-                eff_limits.target_checkpoint_slots = 0;
+        auto try_fit_pool = [&]() -> std::optional<PoolConfig> {
+            PoolConfig pool{
+                .max_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1,
+                .kv = fmt_has_checkpoints ? default_geom : base_geom,
+                .checkpoint_slots = fmt_has_checkpoints ? 1 : 0,
+                .prefill_chunk_tokens = prefill_chunk,
+            };
+            if (fixed_pool) {
+                pool = *fixed_pool;
+                return score_pool(pool, false) ? std::optional<PoolConfig>(pool) : std::nullopt;
             }
-            const bool suppress_auto_expand =
-                eff_limits.auto_expand_slots && !inventory.capacity.is_fully_resident;
-            pool = fit_pool_config(
-                eff_limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk,
-                [&](const PoolConfig& candidate) {
-                    if (minimum_only &&
-                        (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
-                         candidate.max_spec_verify_rows > 0 || candidate.neural_slots > 1 ||
-                         candidate.suffix_slots > 1)) {
-                        return false;
+            if (request.pool_limits) {
+                PoolLimits eff_limits = *request.pool_limits;
+                if (!fmt_has_checkpoints) {
+                    eff_limits.checkpoint_slots = 0;
+                    eff_limits.target_checkpoint_slots = 0;
+                }
+                const bool suppress_auto_expand =
+                    eff_limits.auto_expand_slots &&
+                    (!inventory.capacity.is_fully_resident ||
+                     (can_dual_dispatch && !allow_dual_dispatch));
+                pool = fit_pool_config(
+                    eff_limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk,
+                    [&](const PoolConfig& candidate) {
+                        if (minimum_only &&
+                            (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
+                             candidate.max_spec_verify_rows > 0 || candidate.neural_slots > 1 ||
+                             candidate.suffix_slots > 1)) {
+                            return false;
+                        }
+                        return score_pool(candidate, false);
+                    },
+                    prepare_only ? PoolFitMode::prepare_only
+                                 : (suppress_auto_expand ? PoolFitMode::no_auto_expand
+                                                         : PoolFitMode::full));
+                if (!pool.max_slots) return std::nullopt;
+                return pool;
+            }
+            return score_pool(pool, false) ? std::optional<PoolConfig>(pool) : std::nullopt;
+        };
+
+        auto is_protected_pool_squeezed = [&](const PoolConfig& pool) -> bool {
+            if (minimum_only || !request.pool_limits || fixed_pool != nullptr) return false;
+            if (pool.kv.reserved_pages <= pool.kv.initial_mapped_pages) return false;
+            const PoolLimits& lim = *request.pool_limits;
+            const int protected_slots_target =
+                std::min({lim.max_slots, lim.target_active_slots, active_target});
+            const bool protect_ckpt = lim.checkpoint_slots_explicit || protected_slots_target > 1;
+            const int protected_ckpt_target =
+                (fmt_has_checkpoints && protect_ckpt && lim.checkpoint_slots > 0 &&
+                 lim.target_checkpoint_slots > 0)
+                    ? 1
+                    : 0;
+            const int max_neural =
+                (lim.use_drafter_placement_neural_cap && plan.drafter_placement)
+                    ? plan.drafter_placement->max_neural_slots
+                    : lim.max_neural_slots;
+            const int max_suffix = std::min(lim.max_suffix_slots, lim.max_slots);
+            const int raw_verify_cap =
+                lim.auto_expand_slots
+                    ? std::min(lim.max_spec_verify_rows, k_initial_auto_expand_verify_rows)
+                    : ((lim.use_multi_slot_spec && protected_slots_target > 1)
+                           ? lim.max_spec_verify_rows
+                           : std::min(lim.max_spec_verify_rows, k_initial_auto_expand_verify_rows));
+            const int target_verify_rows =
+                (max_neural > 0 || max_suffix > 0) && raw_verify_cap > 1
+                    ? floor_verify_bucket_rows(raw_verify_cap)
+                    : 0;
+            const int slot_cap = target_verify_rows > 0 ? protected_slots_target : 1;
+            const int target_neural = std::min(max_neural, slot_cap);
+            const int target_suffix = std::min(max_suffix, slot_cap);
+            return pool.max_slots < protected_slots_target ||
+                   pool.checkpoint_slots < protected_ckpt_target ||
+                   pool.max_spec_verify_rows < target_verify_rows ||
+                   pool.neural_slots < target_neural || pool.suffix_slots < target_suffix;
+        };
+
+        std::optional<PoolConfig> chosen_pool = try_fit_pool();
+        if (!chosen_pool && allow_dual_dispatch) {
+            allow_dual_dispatch = false;
+            chosen_pool = try_fit_pool();
+        } else if (chosen_pool && allow_dual_dispatch && request.use_cuda_graphs &&
+                   is_protected_pool_squeezed(*chosen_pool)) {
+            if (score_pool(*chosen_pool, false)) {
+                const ChoiceRank dual_rank = choice_rank(choice);
+                allow_dual_dispatch = false;
+                if (std::optional<PoolConfig> single_pool = try_fit_pool();
+                    single_pool && score_pool(*single_pool, false)) {
+                    const ChoiceRank single_rank = choice_rank(choice);
+                    const bool beats_protected = std::lexicographical_compare(
+                        std::begin(dual_rank.protected_work), std::end(dual_rank.protected_work),
+                        std::begin(single_rank.protected_work),
+                        std::end(single_rank.protected_work));
+                    if (beats_protected) {
+                        chosen_pool = single_pool;
+                    } else {
+                        allow_dual_dispatch = true;
                     }
-                    return score_pool(candidate, false);
-                },
-                prepare_only || suppress_auto_expand);
-            if (!pool.max_slots) return false;
+                } else {
+                    allow_dual_dispatch = true;
+                }
+            }
         }
-        const bool accepted = score_pool(pool, publish_winner);
-        if (accepted && chosen_pool_out) *chosen_pool_out = pool;
+        if (!chosen_pool) return false;
+        const bool accepted = publish_winner ? score_pool(*chosen_pool, true) : true;
+        if (accepted && chosen_pool_out) *chosen_pool_out = *chosen_pool;
         return accepted;
     }
 
@@ -1065,28 +1179,29 @@ struct Planner {
         }
 
         if (best.is_feasible) {
-            ChoiceUpperBound ub{};
-            ub.max_ctx_tokens = *fitted_ctx;
-            ub.min_profile_order = spec.profile_order;
-            ub.can_beat_protected_work =
+            ChoiceUpperBound bound{};
+            bound.max_ctx_tokens = *fitted_ctx;
+            bound.min_profile_order = spec.profile_order;
+            bound.can_beat_protected_work =
                 request.pool_limits.has_value() || !best.selected.capacity.is_fully_resident;
-            ub.can_be_fully_resident =
+            bound.can_be_fully_resident =
                 spec.placement.backing == ExpertBacking::none ||
                 (spec.placement.is_elastic && spec.placement.mode == SpillMode::gpu &&
                  !spec.placement.uses_tier);
-            ub.min_tier_order = spec.variant.tier_order;
-            ub.can_promote_direct_elastic_gpu =
+            bound.min_tier_order = spec.variant.tier_order;
+            bound.can_promote_direct_elastic_gpu =
                 request.spill_mode == SpillMode::auto_pick &&
                 spec.placement.mode == SpillMode::gpu && spec.placement.is_elastic &&
                 !spec.placement.uses_tier && spec.placement.backing == ExpertBacking::pinned_ram;
-            ub.can_have_pinned_host_table =
+            bound.can_have_pinned_host_table =
                 footprint.aux_mmap_bytes > 0 && spec.variant.ple_io == PleIoPreference::ram;
-            ub.must_use_kv_resident = is_resident;
-            ub.min_working_set_order = spec.variant.working_set_order;
-            ub.max_resident_experts = total_moe_experts;
-            ub.min_vision_order = spec.variant.vision_order;
-            ub.min_upgrade_order = spec.variant.upgrade_order;
-            if (!can_outrank(ub, best.selected)) return;
+            bound.can_allow_direct_dispatch = true;
+            bound.must_use_kv_resident = is_resident;
+            bound.min_working_set_order = spec.variant.working_set_order;
+            bound.max_resident_experts = total_moe_experts;
+            bound.min_vision_order = spec.variant.vision_order;
+            bound.min_upgrade_order = spec.variant.upgrade_order;
+            if (!can_outrank(bound, choice_rank(best.selected))) return;
         }
 
         int chosen_prefix = 0;
@@ -1217,10 +1332,13 @@ struct Planner {
             const ExpertPlacement* res_placement_ptr = &placement;
             const CacheSchedule* res_schedule_ptr = &schedule;
             if (placement.backing == ExpertBacking::pinned_ram) {
-                const int target_pages =
-                    checked::narrow<int>(checked::ceil_div(target.tokens, fmt_layout.page_tokens));
+                const int reserve_pages =
+                    (request.ctx.mode == CtxMode::fixed)
+                        ? checked::narrow<int>(
+                              checked::ceil_div(target.tokens, fmt_layout.page_tokens))
+                        : probe_res_pages;
                 const std::size_t kv_res_pin_bytes =
-                    kv_resident_host_bytes_for(fmt_layout, target_pages, host.page_bytes);
+                    kv_resident_host_bytes_for(fmt_layout, reserve_pages, host.page_bytes);
                 const std::size_t reserved_pin_bytes =
                     add(non_expert_pin_bytes(variant, true), kv_res_pin_bytes);
                 const std::size_t base_expert_pin_bytes =
@@ -1736,6 +1854,24 @@ int reconcile_pages(const ReconcileInput& in) noexcept {
     return mem::reconcile_pages(req);
 }
 
+std::size_t kv_resident_grow_vram_bytes(const MemoryPlan& plan, std::size_t vmm_granularity_bytes,
+                                        const KvResidentCapability& kv_resident, int max_decode_m,
+                                        std::size_t host_page_bytes) noexcept {
+    const int floor_pages = std::max(1, plan.pool.kv.initial_mapped_pages);
+    if (!plan.uses_kv_resident() || plan.pool.kv.reserved_pages <= floor_pages) return 0;
+    const std::size_t eff_gran =
+        std::max(vmm_granularity_bytes, plan.kv_layout.vmm_grow_chunk_bytes);
+    const int step_rows = kv_resident_max_step_rows(plan.pool.max_spec_verify_rows, max_decode_m,
+                                                    plan.pool.max_slots);
+    const KvExtentInput kv_in = plan.kv_layout.extent_input(
+        floor_pages, eff_gran, true, host_page_bytes, plan.resident_pages,
+        kv_resident.max_selected_blocks_per_row, kv_resident.sparse_block_tokens, step_rows,
+        std::max(1, plan.pool.prefill_chunk_tokens));
+    const KvBytes phase = kv_phase_bytes(kv_in, static_cast<std::size_t>(plan.pool.kv.reserved_pages),
+                                         static_cast<std::size_t>(floor_pages));
+    return phase.valid ? phase.grow_vram_bytes : std::size_t{0};
+}
+
 PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,
                      FunctionRef<bool(const PoolConfig&)> accepts, bool prepare_only) {
     const int page_tokens = plan.pool.kv.page_tokens > 0
@@ -1769,7 +1905,8 @@ PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefi
     base_geom.tail_pages = 0;
     return fit_pool_config(
         limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk_tokens,
-        [&](const PoolConfig& candidate) { return !accepts || accepts(candidate); }, prepare_only);
+        [&](const PoolConfig& candidate) { return !accepts || accepts(candidate); },
+        prepare_only ? PoolFitMode::prepare_only : PoolFitMode::full);
 }
 
 MemoryPlan plan(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
@@ -1868,6 +2005,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         json["runtime_pin_overhead_bytes"] = plan.runtime_pin_overhead_bytes;
         json["resolved_spill_mode"] = seppia::name_of(plan.resolved_spill_mode);
         json["has_spilled_experts"] = plan.has_spilled_experts;
+        json["allow_dual_dispatch"] = plan.allow_dual_dispatch;
         json["spill_mode_fallback_reason"] = plan.spill_mode_fallback_reason;
         if (plan.spec_plan) {
             const SpecPlanSummary& spec = *plan.spec_plan;

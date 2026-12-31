@@ -8,11 +8,14 @@
 #include "gguf_writer.h"
 #include "spec/dflash2/config.h"
 #include "moe/cache_plan.h"
+#include "models/common/elastic_plan.h"
 #include "models/common/footprint.h"
 #include "models/common/model.h"
 #include "nn/pruned_head.h"
 #include "models/common/registry.h"
 #include "models/common/reclaim.h"
+#include "models/muse_glimmer/arch.h"
+#include "models/nemochonk/arch.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen4/arch.h"
 #include "plan_fixtures.h"
@@ -123,11 +126,11 @@ void assert_plan_conservation(const mem::MemoryPlan& plan,
     for (std::size_t i = 0; i < devs.size(); ++i) {
         const auto& c = plan.cards[i];
         SEPPIA_TEST_CHECK(c.estimated_free_vram_bytes >= c.vram_floor_bytes);
-        const std::size_t raw_free =
-            devs[i].has_nvml_free
-                ? std::min(devs[i].cuda_free_bytes,
-                           std::min(devs[i].nvml_free_bytes, devs[i].total_vram_bytes))
-                : devs[i].cuda_free_bytes;
+        const std::size_t raw_free = std::min(
+            mem::physical_free_vram_bytes(devs[i].cuda_free_bytes, devs[i].nvml_free_bytes,
+                                          devs[i].has_nvml_free, devs[i].is_wddm,
+                                          devs[i].is_unified_memory),
+            devs[i].total_vram_bytes);
         const std::size_t avail_free =
             i == 0 ? std::min(devs[i].total_vram_bytes, mem::sat_add(raw_free, primary_reclaim_bytes))
                    : raw_free;
@@ -2050,7 +2053,7 @@ void test_linux_24g_qwen4_vram_budget_non_double_sub() {
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = kv::Format::fp8;
-        if (!models::qwen4::is_supported_kv_format(fmt)) continue;
+        if (!kv::is_supported_format(fmt)) continue;
         const auto lb = models::qwen4::single_layer_kv_bytes(fmt, 16, q4_cfg);
         fp.kv_by_format[i] = mem::KvFormatFootprint::layered(
             16, static_cast<std::size_t>(models::qwen4::num_full_layers(q4_cfg)), lb.k, lb.v,
@@ -3448,7 +3451,13 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
         SEPPIA_TEST_CHECK(plan12.is_feasible);
         SEPPIA_TEST_EQ(plan12.vision_mode, gpu::VisionMode::off);
         SEPPIA_TEST_EQ(plan12.expert_backing, mem::ExpertBacking::pinned_ram);
-        SEPPIA_TEST_EQ(plan12.resolved_ple_io, PleIoPreference::ram);
+        SEPPIA_TEST_EQ(plan12.resolved_ple_io, PleIoPreference::mmap);
+
+        const mem::HostSnapshot ample_host = make_host(64, 36);
+        const mem::MemoryPlan plan12_ample = mem::plan(dev12, ample_host, fp, req);
+        SEPPIA_TEST_CHECK(plan12_ample.is_feasible);
+        SEPPIA_TEST_EQ(plan12_ample.expert_backing, mem::ExpertBacking::pinned_ram);
+        SEPPIA_TEST_EQ(plan12_ample.resolved_ple_io, PleIoPreference::ram);
 
         const mem::HostSnapshot tight_host = make_host(64, 14);
         const mem::MemoryPlan plan12_tight = mem::plan(dev12, tight_host, fp, req);
@@ -3629,14 +3638,24 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         return plan;
     };
 
+    constexpr std::size_t k_per_graph_bytes =
+        std::size_t{40} * mem::k_prepare_graph_per_layer_per_graph_bytes;
+    const mem::PoolConfig solo_pool{.max_slots = 1};
+    const std::size_t k_base_graph_bytes =
+        mem::k_prepare_graph_context_baseline_bytes +
+        mem::count_warm_graphs({}, solo_pool, false) * k_per_graph_bytes;
+
     const mem::MemoryPlan no_graph_1 = plan_for(1, false, false);
     const mem::MemoryPlan graph_1 = plan_for(1, true, false);
     SEPPIA_TEST_EQ(graph_1.cards[0].scratch_and_graph_bytes,
-                   no_graph_1.cards[0].scratch_and_graph_bytes + 56 * k_mib);
+                   no_graph_1.cards[0].scratch_and_graph_bytes + k_base_graph_bytes);
 
     const mem::MemoryPlan graph_1_draft = plan_for(1, true, true);
+    const std::size_t k_base_draft_bytes =
+        mem::k_prepare_graph_context_baseline_bytes + mem::k_prepare_drafter_graph_bytes +
+        mem::count_warm_graphs({}, solo_pool, true) * k_per_graph_bytes;
     SEPPIA_TEST_EQ(graph_1_draft.cards[0].scratch_and_graph_bytes,
-                   graph_1.cards[0].scratch_and_graph_bytes + 32 * k_mib);
+                   no_graph_1.cards[0].scratch_and_graph_bytes + k_base_draft_bytes);
 
     std::size_t prev_graph_delta = 0;
     for (const auto& [slots, extra_buckets] :
@@ -3645,7 +3664,10 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         const mem::MemoryPlan without_g = plan_for(slots, false, false);
         const std::size_t graph_delta =
             with_g.cards[0].scratch_and_graph_bytes - without_g.cards[0].scratch_and_graph_bytes;
-        const std::size_t expected_graph_bytes = (56 + extra_buckets * 40) * k_mib;
+        const std::size_t extra_graphs =
+            extra_buckets > 0 ? (std::size_t{3} + extra_buckets * std::size_t{3}) : std::size_t{0};
+        const std::size_t expected_graph_bytes =
+            k_base_graph_bytes + extra_graphs * k_per_graph_bytes;
         SEPPIA_TEST_EQ(graph_delta, expected_graph_bytes);
         SEPPIA_TEST_CHECK(graph_delta >= prev_graph_delta);
         prev_graph_delta = graph_delta;
@@ -3661,6 +3683,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         req.use_cuda_graphs = use_graphs;
         req.has_drafter = true;
         req.is_embed_host = false;
+        req.is_max_batch_explicit = true;
         req.max_batch_slots = max_slots;
         req.vram_budget_bytes = budget;
         req.pool_limits = mem::PoolLimits{
@@ -3669,7 +3692,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
             .target_active_slots = max_slots,
             .max_spec_verify_rows = 32,
             .max_neural_slots = neural_cap,
-            .auto_expand_slots = true,
+            .auto_expand_slots = false,
             .use_multi_slot_spec = true,
         };
         const mem::MemoryPlan plan = mem::plan(dev24, host, fp, req);
@@ -3682,7 +3705,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     SEPPIA_TEST_EQ(pool_n7_g.pool.neural_slots, 7);
     SEPPIA_TEST_EQ(pool_n7_g.cards[0].scratch_and_graph_bytes -
                        pool_n7_ng.cards[0].scratch_and_graph_bytes,
-                   (56 + 4 * 40 + 32) * k_mib);
+                   mem::prepare_graph_bytes(40, true, true, pool_n7_g.pool));
 
     const mem::MemoryPlan pool_n12_g = plan_pool(12, 12, true);
     const mem::MemoryPlan pool_n12_ng = plan_pool(12, 12, false);
@@ -3690,12 +3713,18 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     SEPPIA_TEST_EQ(pool_n12_g.pool.neural_slots, 12);
     SEPPIA_TEST_EQ(pool_n12_g.cards[0].scratch_and_graph_bytes -
                        pool_n12_ng.cards[0].scratch_and_graph_bytes,
-                   (56 + 4 * 40 + 32 + 12) * k_mib);
+                   mem::prepare_graph_bytes(40, true, true, pool_n12_g.pool));
+    SEPPIA_TEST_EQ(mem::prepare_graph_bytes(40, true, true, pool_n12_g.pool) -
+                       mem::prepare_graph_bytes(40, true, true, pool_n7_g.pool),
+                   12 * k_mib);
 
     const auto& card12 = pool_n12_g.cards[0];
-    const std::size_t used_12 =
-        card12.static_weights_bytes + card12.kv_reserved_bytes + card12.scratch_and_graph_bytes;
-    const std::size_t tight_budget = used_12 - 96 * k_mib;
+    const std::size_t graph_12 = mem::prepare_graph_bytes(40, true, true, pool_n12_g.pool);
+    const std::size_t graph_8_n1_v0 =
+        mem::prepare_graph_bytes(40, true, true, mem::PoolConfig{.max_slots = 8, .neural_slots = 1});
+    const std::size_t base_used_12 = card12.static_weights_bytes + card12.kv_reserved_bytes +
+                                     (card12.scratch_and_graph_bytes - graph_12 - 11 * 4 * k_mib);
+    const std::size_t tight_budget = base_used_12 + graph_8_n1_v0 + 2 * k_mib;
     const mem::MemoryPlan untrimmed_no_graph = plan_pool(12, 12, false, tight_budget);
     SEPPIA_TEST_EQ(untrimmed_no_graph.pool.max_slots, 12);
     SEPPIA_TEST_EQ(untrimmed_no_graph.pool.neural_slots, 12);
@@ -4390,7 +4419,15 @@ void test_issue589_vision_dynamic_preserves_checkpoint_slot() {
         }
         SEPPIA_TEST_CHECK(saw_ckpt);
 
-        const std::size_t trap_free = min_feasible_free + 180 * k_mib;
+        const std::size_t slot2_graph_delta =
+            mem::prepare_graph_bytes(mg_fp.num_layers, true, true, mem::PoolConfig{.max_slots = 2},
+                                     mg_fp.warm_graphs) -
+            mem::prepare_graph_bytes(mg_fp.num_layers, true, true, mem::PoolConfig{.max_slots = 1},
+                                     mg_fp.warm_graphs);
+        const std::size_t trap_free =
+            min_feasible_free +
+            std::max<std::size_t>(180 * k_mib, mg_fp.bytes_per_slot_state + slot2_graph_delta +
+                                                   32 * k_mib);
         const std::array trap_devs{make_wddm_4090(trap_free)};
         mem::PlanRequest explicit_batch_req = req;
         explicit_batch_req.is_max_batch_explicit = true;
@@ -4409,7 +4446,16 @@ void test_issue589_vision_dynamic_preserves_checkpoint_slot() {
         SEPPIA_TEST_CHECK(no_ckpt_plan.is_feasible);
         assert_plan_conservation(no_ckpt_plan, trap_devs, mg_fp);
         SEPPIA_TEST_EQ(no_ckpt_plan.pool.checkpoint_slots, 0);
-        SEPPIA_TEST_EQ(no_ckpt_plan.pool.max_slots, 2);
+        SEPPIA_TEST_CHECK(no_ckpt_plan.pool.max_spec_verify_rows >= 2);
+
+        mem::PlanRequest no_ckpt_no_spec_req = no_ckpt_req;
+        no_ckpt_no_spec_req.pool_limits->max_spec_verify_rows = 0;
+        const mem::MemoryPlan no_ckpt_no_spec_plan =
+            mem::plan(trap_devs, host, mg_fp, no_ckpt_no_spec_req);
+        SEPPIA_TEST_CHECK(no_ckpt_no_spec_plan.is_feasible);
+        assert_plan_conservation(no_ckpt_no_spec_plan, trap_devs, mg_fp);
+        SEPPIA_TEST_EQ(no_ckpt_no_spec_plan.pool.checkpoint_slots, 0);
+        SEPPIA_TEST_EQ(no_ckpt_no_spec_plan.pool.max_slots, 2);
     }
 
     struct VisionFamilyProfile {
@@ -4709,29 +4755,212 @@ void test_vram_budget_ladder_monotonic_moe_and_batch_slots() {
     SEPPIA_TEST_CHECK(saw_full_resident_expanded);
 }
 
-void test_expected_warm_graph_count_scales_with_slot_buckets() {
-    mem::PoolConfig pool1{};
-    pool1.max_slots = 1;
-    pool1.max_spec_verify_rows = 48;
-    mem::PoolConfig pool2 = pool1;
-    pool2.max_slots = 2;
-    mem::PoolConfig pool20 = pool1;
-    pool20.max_slots = 20;
+void test_warm_graph_measure_equals_execute_ssot() {
+    auto manual_execute_count = [](const mem::WarmGraphProfile& raw_profile,
+                                   const mem::PoolConfig& pool, bool has_drafter) -> std::size_t {
+        const mem::WarmGraphProfile prof =
+            raw_profile.empty() ? mem::default_warm_graph_profile(has_drafter) : raw_profile;
+        const int max_slots = std::max(1, pool.max_slots);
+        std::vector<int> slot_buckets;
+        for (int b : mem::k_slot_buckets) {
+            const int s = std::min(b, max_slots);
+            if (slot_buckets.empty() || slot_buckets.back() != s) slot_buckets.push_back(s);
+            if (s == max_slots) break;
+        }
+        const int raw_vcap = mem::floor_verify_bucket_rows(pool.max_spec_verify_rows);
+        const int vcap =
+            prof.max_verify_rows_cap >= 0 ? std::min(raw_vcap, prof.max_verify_rows_cap) : raw_vcap;
+        std::vector<int> verify_buckets;
+        if (vcap > 1) {
+            for (int r : mem::k_verify_bucket_rows) {
+                if (r > 1 && r <= vcap) verify_buckets.push_back(r);
+            }
+        }
+        const mem::WarmGraphPlan plan{
+            .flags = prof.flags | mem::k_warm_graphs_enabled | mem::k_warm_pool_ready,
+            .max_slots = max_slots,
+            .max_verify_rows = vcap,
+            .max_decode_m = prof.max_decode_m,
+        };
+        std::vector<std::uint64_t> keys;
+        const auto record = [&](const mem::WarmBatch& b) {
+            keys.push_back(mem::warm_batch_graph_key(b, prof));
+        };
+        mem::for_each_warm_graph(plan, slot_buckets, verify_buckets, record);
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        std::size_t n = keys.size();
+        if (prof.doubles_sparse_batches) n *= 2u;
+        n += static_cast<std::size_t>(std::max(0, prof.extra_solo_graphs));
+        if (vcap > 1) n += static_cast<std::size_t>(std::max(0, prof.extra_verify_solo_graphs));
+        return n;
+    };
 
-    const std::size_t b1_def = mem::prepare_graph_bytes(40, true, false, pool1, 0);
-    const std::size_t b1_exp = mem::prepare_graph_bytes(40, true, false, pool1, 24);
-    const std::size_t b2_def = mem::prepare_graph_bytes(40, true, false, pool2, 0);
-    const std::size_t b2_exp = mem::prepare_graph_bytes(40, true, false, pool2, 24);
-    const std::size_t b20_def = mem::prepare_graph_bytes(40, true, false, pool20, 0);
-    const std::size_t b20_exp = mem::prepare_graph_bytes(40, true, false, pool20, 24);
+    const std::array<mem::WarmGraphProfile, 5> profiles{{
+        mem::WarmGraphProfile{},
+        models::qwen4::warm_graph_profile({.has_drafter = true,
+                                           .record_taps = true,
+                                           .use_trees = true,
+                                           .has_sparse_attn = true}),
+        mem::WarmGraphProfile{
+            .flags = mem::k_warm_fast_head | mem::k_warm_second_slot | mem::k_warm_topk_verify |
+                     mem::k_warm_dense_verify_slow | mem::k_warm_dense_decode |
+                     mem::k_warm_seal_after,
+            .max_decode_m = 8,
+            .graph_layers = 48,
+            .extra_solo_graphs = 2,
+        },
+        mem::WarmGraphProfile{
+            .flags = mem::k_warm_fast_head | mem::k_warm_topk_verify | mem::k_warm_dense_decode |
+                     mem::k_warm_seal_after,
+            .max_decode_m = 8,
+            .extra_solo_graphs = 16,
+            .doubles_sparse_batches = true,
+        },
+        mem::WarmGraphProfile{
+            .flags = mem::k_warm_second_slot | mem::k_warm_seal_after,
+            .max_decode_m = 0,
+            .max_verify_rows_cap = 0,
+            .extra_solo_graphs = 19,
+        },
+    }};
 
-    SEPPIA_TEST_EQ(b1_exp, b1_def);
-    SEPPIA_TEST_CHECK(b2_exp > b2_def);
-    SEPPIA_TEST_EQ(b2_exp - b2_def, (7 - 5) * 40 * (std::size_t{512} << 10));
-    SEPPIA_TEST_CHECK(b20_exp > b20_def);
-    SEPPIA_TEST_EQ(b20_exp - b20_def, (24 - 17) * 40 * (std::size_t{512} << 10));
-    SEPPIA_TEST_CHECK(b1_exp < b2_exp);
-    SEPPIA_TEST_CHECK(b2_exp < b20_exp);
+    for (const mem::WarmGraphProfile& prof : profiles) {
+        for (const bool has_drafter : {false, true}) {
+            for (const int slots : {1, 2, 4, 8, 14}) {
+                for (const int vrows : {0, 32, 48, 128}) {
+                    mem::PoolConfig pool{};
+                    pool.max_slots = slots;
+                    pool.max_spec_verify_rows = vrows;
+                    const std::size_t measured = mem::count_warm_graphs(prof, pool, has_drafter);
+                    const std::size_t executed = manual_execute_count(prof, pool, has_drafter);
+                    SEPPIA_TEST_EQ(measured, executed);
+                    SEPPIA_TEST_CHECK(measured > 0);
+                }
+            }
+        }
+    }
+
+    mem::PoolConfig p1{.max_slots = 1, .max_spec_verify_rows = 48};
+    mem::PoolConfig p2{.max_slots = 2, .max_spec_verify_rows = 48};
+    mem::PoolConfig p14{.max_slots = 14, .max_spec_verify_rows = 48};
+    const mem::WarmGraphProfile q4_prof = models::qwen4::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+    });
+    const std::size_t b1 = mem::prepare_graph_bytes(40, true, true, p1, q4_prof);
+    const std::size_t b2 = mem::prepare_graph_bytes(40, true, true, p2, q4_prof);
+    const std::size_t b14 = mem::prepare_graph_bytes(40, true, true, p14, q4_prof);
+    SEPPIA_TEST_CHECK(b1 < b2);
+    SEPPIA_TEST_CHECK(b2 < b14);
+
+    const mem::WarmGraphProfile looped_24{.flags = mem::default_warm_graph_profile(false).flags,
+                                          .max_decode_m = 8,
+                                          .graph_layers = 24};
+    const mem::WarmGraphProfile looped_48{.flags = mem::default_warm_graph_profile(false).flags,
+                                          .max_decode_m = 8,
+                                          .graph_layers = 48};
+    mem::PoolConfig p14_v0{.max_slots = 14, .max_spec_verify_rows = 0};
+    const std::size_t g24 = mem::prepare_graph_bytes(24, true, false, p14_v0, looped_24);
+    const std::size_t g48 = mem::prepare_graph_bytes(24, true, false, p14_v0, looped_48);
+    SEPPIA_TEST_EQ(g48 - mem::k_prepare_graph_context_baseline_bytes,
+                   2u * (g24 - mem::k_prepare_graph_context_baseline_bytes));
+
+    const auto count_verify = [](int slots, int rows, mem::WarmFlags flags) {
+        std::vector<mem::WarmBatch> out;
+        const auto emit = [&](const mem::WarmBatch& b) { out.push_back(b); };
+        mem::for_each_verify_graph({.slots = slots, .rows = rows, .flags = flags}, emit);
+        return out;
+    };
+    const mem::WarmFlags full_verify =
+        mem::k_warm_fast_head | mem::k_warm_dense_decode | mem::k_warm_record_taps;
+    const auto v1_taps = count_verify(1, 8, full_verify);
+    const auto v2_taps = count_verify(2, 8, full_verify);
+    SEPPIA_TEST_EQ(v1_taps.size(), std::size_t{5});
+    SEPPIA_TEST_EQ(v2_taps.size(), std::size_t{5});
+    bool saw_v1_dense = false;
+    bool saw_v1_notaps_greedy = false;
+    bool saw_v1_notaps_topk = false;
+    for (const mem::WarmBatch& b : v1_taps) {
+        if (b.head == mem::WarmHead::dense) saw_v1_dense = true;
+        if (!b.record_taps && b.head == mem::WarmHead::greedy) saw_v1_notaps_greedy = true;
+        if (!b.record_taps && b.head == mem::WarmHead::topk) saw_v1_notaps_topk = true;
+    }
+    SEPPIA_TEST_CHECK(saw_v1_dense);
+    SEPPIA_TEST_CHECK(saw_v1_notaps_greedy);
+    SEPPIA_TEST_CHECK(saw_v1_notaps_topk);
+
+    const mem::WarmFlags fast_dense = mem::k_warm_fast_head | mem::k_warm_dense_decode;
+    SEPPIA_TEST_EQ(count_verify(1, 8, fast_dense).size(), std::size_t{3});
+    SEPPIA_TEST_EQ(count_verify(2, 8, fast_dense).size(), std::size_t{3});
+    SEPPIA_TEST_EQ(count_verify(1, 8, mem::k_warm_record_taps).size(), std::size_t{2});
+    SEPPIA_TEST_EQ(count_verify(2, 8, mem::k_warm_record_taps).size(), std::size_t{2});
+
+    const auto count_suffix_burst = [](bool with_taps) {
+        std::vector<mem::WarmBatch> out;
+        const std::array<int, 1> sb{1};
+        const std::array<int, 1> vb{16};
+        const mem::WarmGraphPlan plan{
+            .flags = mem::k_warm_graphs_enabled | mem::k_warm_pool_ready |
+                     mem::k_warm_topk_verify | mem::k_warm_fast_head |
+                     mem::k_warm_dense_decode |
+                     (with_taps ? mem::k_warm_record_taps : mem::k_warm_none),
+            .max_slots = 1,
+            .max_verify_rows = 16,
+            .max_decode_m = 8,
+        };
+        const auto emit = [&](const mem::WarmBatch& b) {
+            if (b.rows > b.slots || b.force_verify) out.push_back(b);
+        };
+        mem::for_each_warm_graph(plan, sb, vb, emit);
+        return out;
+    };
+    const auto burst_taps = count_suffix_burst(true);
+    const auto burst_notaps = count_suffix_burst(false);
+    SEPPIA_TEST_EQ(burst_taps.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(burst_notaps.size(), std::size_t{1});
+    for (const mem::WarmBatch& b : burst_taps) SEPPIA_TEST_EQ(b.head, mem::WarmHead::greedy);
+    for (const mem::WarmBatch& b : burst_notaps) SEPPIA_TEST_EQ(b.head, mem::WarmHead::greedy);
+
+    const auto count_plain_verify_notaps = [](int max_slots) {
+        std::size_t verify_notaps = 0;
+        std::size_t verify_taps = 0;
+        const std::array<int, 2> sb{1, 2};
+        const std::array<int, 1> vb{8};
+        const mem::WarmGraphPlan plan{
+            .flags = mem::k_warm_graphs_enabled | mem::k_warm_pool_ready | mem::k_warm_record_taps,
+            .max_slots = max_slots,
+            .max_verify_rows = 8,
+            .max_decode_m = 8,
+        };
+        const auto emit = [&](const mem::WarmBatch& b) {
+            if (b.rows <= b.slots && !b.force_verify) return;
+            if (b.record_taps) ++verify_taps;
+            else ++verify_notaps;
+        };
+        mem::for_each_warm_graph(plan, sb, vb, emit);
+        return std::pair{verify_taps, verify_notaps};
+    };
+    const auto [plain1_taps, plain1_notaps] = count_plain_verify_notaps(1);
+    const auto [plain2_taps, plain2_notaps] = count_plain_verify_notaps(2);
+    SEPPIA_TEST_EQ(plain1_taps, std::size_t{1});
+    SEPPIA_TEST_EQ(plain1_notaps, std::size_t{1});
+    SEPPIA_TEST_EQ(plain2_taps, std::size_t{2});
+    SEPPIA_TEST_EQ(plain2_notaps, std::size_t{2});
+
+    const mem::WarmGraphProfile nemo_taps{
+        .flags = mem::k_warm_fast_head | mem::k_warm_topk_verify | mem::k_warm_dense_decode |
+                 mem::k_warm_record_taps | mem::k_warm_seal_after,
+        .max_decode_m = 8,
+        .doubles_sparse_batches = true,
+    };
+    const mem::PoolConfig p1_v16{.max_slots = 1, .max_spec_verify_rows = 16};
+    const std::size_t nemo_s1_graphs = mem::count_warm_graphs(nemo_taps, p1_v16, true);
+    const mem::PoolConfig p1_v0{.max_slots = 1, .max_spec_verify_rows = 0};
+    const std::size_t nemo_s1_decode_only = mem::count_warm_graphs(nemo_taps, p1_v0, true);
+    SEPPIA_TEST_EQ(nemo_s1_graphs - nemo_s1_decode_only, std::size_t{48});
 }
 
 void test_format_plan_json_emits_wddm_parking_and_pin_limit() {
@@ -4997,15 +5226,25 @@ void test_issue640_infeasible_plan_diagnostic_format_and_cards() {
 }
 
 void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
+    const mem::WarmGraphProfile q4_prof = models::qwen4::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+    });
+    const mem::WarmGraphProfile nodraft_prof =
+        models::qwen4::warm_graph_profile({.has_sparse_attn = true});
     mem::PoolConfig pool{};
     pool.max_slots = 8;
     pool.max_spec_verify_rows = 32;
     pool.neural_slots = 4;
-    const std::size_t single_b = mem::prepare_graph_bytes(40, true, true, pool, 54, false);
-    const std::size_t dual_b = mem::prepare_graph_bytes(40, true, true, pool, 54, true);
+    const std::size_t single_b =
+        mem::prepare_graph_bytes(40, true, true, pool, q4_prof, {.dual_dispatch = false});
+    const std::size_t dual_b =
+        mem::prepare_graph_bytes(40, true, true, pool, q4_prof, {.dual_dispatch = true});
     SEPPIA_TEST_CHECK(dual_b > single_b);
 
-    auto make_elastic_fp = [](int experts_per_layer) {
+    auto make_elastic_fp = [&](int experts_per_layer) {
         mem::ModelFootprint fp =
             make_moe_footprint(40, experts_per_layer, 8, 1760 * k_kib, 2600 * k_mib, 480 * k_mib);
         fp.embed_bytes = 512 * k_mib;
@@ -5015,7 +5254,7 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
         fp.supports_tier_parking = true;
         fp.num_layers = 40;
         fp.decode_scratch_bytes = 256 * k_mib;
-        fp.expected_warm_graph_count = 54;
+        fp.warm_graphs = nodraft_prof;
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
         fp.default_kv_format = kv::Format::fp8;
         return fp;
@@ -5053,16 +5292,16 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     SEPPIA_TEST_CHECK(plan_full.expert_layers[0].is_elastic);
     SEPPIA_TEST_EQ(plan_full.cards[0].expert_slots_total, 40 * 220);
 
-    const mem::ModelFootprint fp_spilled = make_elastic_fp(280);
+    const mem::ModelFootprint fp_spilled = make_elastic_fp(300);
     const mem::MemoryPlan plan_spilled = mem::plan(devs, host, fp_spilled, req);
     SEPPIA_TEST_CHECK(plan_spilled.is_feasible);
     SEPPIA_TEST_CHECK(plan_spilled.expert_layers[0].is_elastic);
-    SEPPIA_TEST_CHECK(plan_spilled.cards[0].expert_slots_total < 40 * 280);
+    SEPPIA_TEST_CHECK(plan_spilled.cards[0].expert_slots_total < 40 * 300);
 
-    const std::size_t expected_single =
-        mem::prepare_graph_bytes(40, true, false, plan_spilled.pool, 54, false);
-    const std::size_t expected_dual =
-        mem::prepare_graph_bytes(40, true, false, plan_full.pool, 54, true);
+    const std::size_t expected_single = mem::prepare_graph_bytes(
+        40, true, false, plan_spilled.pool, nodraft_prof, {.dual_dispatch = false});
+    const std::size_t expected_dual = mem::prepare_graph_bytes(
+        40, true, false, plan_full.pool, nodraft_prof, {.dual_dispatch = true});
     SEPPIA_TEST_EQ(plan_full.pool.max_slots, plan_spilled.pool.max_slots);
     SEPPIA_TEST_EQ(plan_full.cards[0].scratch_and_graph_bytes -
                        plan_spilled.cards[0].scratch_and_graph_bytes,
@@ -5075,7 +5314,7 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
         const mem::MemoryPlan plan_spilled_capped = mem::plan(devs, host, fp_spilled, capped);
         SEPPIA_TEST_CHECK(plan_full_capped.is_feasible && plan_spilled_capped.is_feasible);
         SEPPIA_TEST_EQ(plan_full_capped.cards[0].expert_slots_total, 40 * 220);
-        SEPPIA_TEST_CHECK(plan_spilled_capped.cards[0].expert_slots_total < 40 * 280);
+        SEPPIA_TEST_CHECK(plan_spilled_capped.cards[0].expert_slots_total < 40 * 300);
         SEPPIA_TEST_EQ(plan_full_capped.cards[0].scratch_and_graph_bytes,
                        plan_full.cards[0].scratch_and_graph_bytes + mem::k_dual_cap_safety_bytes);
         SEPPIA_TEST_EQ(plan_spilled_capped.cards[0].scratch_and_graph_bytes,
@@ -5095,8 +5334,9 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     s2_v48.max_spec_verify_rows = 48;
     mem::PoolConfig s2_v128 = s2_v48;
     s2_v128.max_spec_verify_rows = 128;
-    SEPPIA_TEST_EQ(mem::prepare_graph_bytes(40, true, true, s2_v128, 114, true),
-                   mem::prepare_graph_bytes(40, true, true, s2_v48, 114, true));
+    SEPPIA_TEST_EQ(
+        mem::prepare_graph_bytes(40, true, true, s2_v128, q4_prof, {.dual_dispatch = true}),
+        mem::prepare_graph_bytes(40, true, true, s2_v48, q4_prof, {.dual_dispatch = true}));
 
     mem::PoolConfig s4_v48{};
     s4_v48.max_slots = 4;
@@ -5105,23 +5345,23 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     s4_v64.max_spec_verify_rows = 64;
     mem::PoolConfig s4_v128 = s4_v48;
     s4_v128.max_spec_verify_rows = 128;
-    const std::size_t b4_48 = mem::prepare_graph_bytes(40, true, true, s4_v48, 0, true);
-    const std::size_t b4_64 = mem::prepare_graph_bytes(40, true, true, s4_v64, 0, true);
-    const std::size_t b4_128 = mem::prepare_graph_bytes(40, true, true, s4_v128, 0, true);
+    const std::size_t b4_48 =
+        mem::prepare_graph_bytes(40, true, true, s4_v48, q4_prof, {.dual_dispatch = true});
+    const std::size_t b4_64 =
+        mem::prepare_graph_bytes(40, true, true, s4_v64, q4_prof, {.dual_dispatch = true});
+    const std::size_t b4_128 =
+        mem::prepare_graph_bytes(40, true, true, s4_v128, q4_prof, {.dual_dispatch = true});
     SEPPIA_TEST_CHECK(b4_64 > b4_48);
     SEPPIA_TEST_EQ(b4_128, b4_64);
-    SEPPIA_TEST_EQ(mem::prepare_graph_bytes(40, true, true, s4_v64, 114, true),
-                   mem::prepare_graph_bytes(40, true, true, s4_v48, 114, true));
 
     mem::PoolConfig s8_v64{};
     s8_v64.max_slots = 8;
     s8_v64.max_spec_verify_rows = 64;
     mem::PoolConfig s8_v128 = s8_v64;
     s8_v128.max_spec_verify_rows = 128;
-    SEPPIA_TEST_CHECK(mem::prepare_graph_bytes(40, true, true, s8_v128, 0, true) >
-                      mem::prepare_graph_bytes(40, true, true, s8_v64, 0, true));
-    SEPPIA_TEST_EQ(mem::prepare_graph_bytes(40, true, true, s8_v128, 114, true),
-                   mem::prepare_graph_bytes(40, true, true, s8_v64, 114, true));
+    SEPPIA_TEST_CHECK(
+        mem::prepare_graph_bytes(40, true, true, s8_v128, q4_prof, {.dual_dispatch = true}) >
+        mem::prepare_graph_bytes(40, true, true, s8_v64, q4_prof, {.dual_dispatch = true}));
 
     const std::array<mem::DeviceSnapshot, 1> dev96{make_dev(0, 96, 94, false, false, true)};
     mem::ModelFootprint capped_fp{};
@@ -5144,21 +5384,28 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     SEPPIA_TEST_CHECK(cap_plan.pool.prefill_chunk_tokens <= 3072);
 
     const std::size_t est_no_extra =
-        mem::estimate_second_graph_set_bytes(40, true, true, s2_v48, 54, 456 * k_mib, 0);
+        mem::estimate_second_graph_set_bytes(40, true, true, s2_v48, q4_prof, 456 * k_mib, 0);
     const std::size_t est_with_extra =
-        mem::estimate_second_graph_set_bytes(40, true, true, s2_v48, 54, 456 * k_mib, 3);
+        mem::estimate_second_graph_set_bytes(40, true, true, s2_v48, q4_prof, 456 * k_mib, 3);
     SEPPIA_TEST_CHECK(est_no_extra >= 456 * k_mib);
     SEPPIA_TEST_CHECK(est_with_extra > est_no_extra);
-    SEPPIA_TEST_EQ(mem::estimate_second_graph_set_bytes(40, false, true, s2_v48, 54, 456 * k_mib, 3),
-                   std::size_t{0});
+    SEPPIA_TEST_EQ(
+        mem::estimate_second_graph_set_bytes(40, false, true, s2_v48, q4_prof, 456 * k_mib, 3),
+        std::size_t{0});
 }
 
 void test_issue663a_static_resident_moe_no_dual_dispatch_graphs() {
     const mem::HostSnapshot host = make_host(64, 48, false);
+    const mem::WarmGraphProfile q4_prof = models::qwen4::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+    });
     mem::ModelFootprint fp =
         make_moe_footprint(40, 256, 8, 1300 * k_kib, 1400 * k_mib, 256 * k_mib);
     fp.num_layers = 40;
-    fp.expected_warm_graph_count = 114;
+    fp.warm_graphs = q4_prof;
     fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 160 * k_kib, 0};
     fp.default_kv_format = kv::Format::fp8;
     fp.prefill = {256 * k_mib, 256 * k_mib};
@@ -5195,9 +5442,9 @@ void test_issue663a_static_resident_moe_no_dual_dispatch_graphs() {
             SEPPIA_TEST_CHECK(!lp.is_elastic);
         }
         const std::size_t single_graph =
-            mem::prepare_graph_bytes(40, true, true, plan.pool, 114, false);
+            mem::prepare_graph_bytes(40, true, true, plan.pool, q4_prof, {.dual_dispatch = false});
         const std::size_t dual_graph =
-            mem::prepare_graph_bytes(40, true, true, plan.pool, 114, true);
+            mem::prepare_graph_bytes(40, true, true, plan.pool, q4_prof, {.dual_dispatch = true});
         SEPPIA_TEST_CHECK(dual_graph > single_graph);
         const int verify_rows =
             std::max({plan.pool.max_spec_verify_rows, plan.pool.max_slots, req.max_decode_m});
@@ -5227,16 +5474,21 @@ void test_issue663a_static_resident_moe_no_dual_dispatch_graphs() {
     SEPPIA_TEST_EQ(elastic_plan.expert_backing, mem::ExpertBacking::pinned_ram);
     SEPPIA_TEST_CHECK(elastic_plan.expert_layers[0].is_elastic);
     if (!elastic_plan.has_spilled_experts) {
-        const std::size_t dual_g =
-            mem::prepare_graph_bytes(40, true, false, elastic_plan.pool, 114, true);
+        const std::size_t dual_g = mem::prepare_graph_bytes(
+            40, true, false, elastic_plan.pool, q4_prof, {.dual_dispatch = true});
         SEPPIA_TEST_CHECK(elastic_plan.cards[0].scratch_and_graph_bytes >= dual_g);
     }
 }
 
 void test_issue663b_prepare_graph_bytes_no_verify_double_count() {
-    constexpr std::size_t k_per_graph = std::size_t{40} * (std::size_t{512} << 10);
-    constexpr std::size_t k_base = std::size_t{16} << 20;
-    constexpr std::size_t k_draft = std::size_t{32} << 20;
+    SEPPIA_TEST_CHECK(mem::k_prepare_graph_per_layer_per_graph_bytes >= (std::size_t{128} << 10));
+    SEPPIA_TEST_CHECK(mem::k_prepare_graph_per_layer_per_graph_bytes <= (std::size_t{256} << 10));
+    const mem::WarmGraphProfile q4_prof = models::qwen4::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+    });
 
     for (const int slots : {1, 2, 4, 8, 32}) {
         mem::PoolConfig p32{};
@@ -5249,29 +5501,38 @@ void test_issue663b_prepare_graph_bytes_no_verify_double_count() {
         mem::PoolConfig p128 = p32;
         p128.max_spec_verify_rows = 128;
 
-        const std::size_t e0_32 = mem::prepare_graph_bytes(40, true, true, p32, 0, false);
-        const std::size_t e0_48 = mem::prepare_graph_bytes(40, true, true, p48, 0, false);
-        const std::size_t e0_64 = mem::prepare_graph_bytes(40, true, true, p64, 0, false);
-        const std::size_t e0_128 = mem::prepare_graph_bytes(40, true, true, p128, 0, false);
-        SEPPIA_TEST_CHECK(e0_48 > e0_32);
-        if (slots >= 4) SEPPIA_TEST_CHECK(e0_64 > e0_48);
-        if (slots >= 8) SEPPIA_TEST_CHECK(e0_128 > e0_64);
-
-        const std::size_t e114_32 = mem::prepare_graph_bytes(40, true, true, p32, 114, false);
-        const std::size_t e114_48 = mem::prepare_graph_bytes(40, true, true, p48, 114, false);
-        const std::size_t e114_64 = mem::prepare_graph_bytes(40, true, true, p64, 114, false);
-        const std::size_t e114_128 = mem::prepare_graph_bytes(40, true, true, p128, 114, false);
-        if (slots == 1) {
-            SEPPIA_TEST_EQ(e114_32, k_base + k_draft + 2u * k_per_graph);
-            SEPPIA_TEST_EQ(e114_48, k_base + k_draft + 3u * k_per_graph);
-            SEPPIA_TEST_EQ(e114_128, e114_48);
+        const std::size_t e0_32 =
+            mem::prepare_graph_bytes(40, true, true, p32, {}, {.dual_dispatch = false});
+        const std::size_t e0_48 =
+            mem::prepare_graph_bytes(40, true, true, p48, {}, {.dual_dispatch = false});
+        const std::size_t e0_64 =
+            mem::prepare_graph_bytes(40, true, true, p64, {}, {.dual_dispatch = false});
+        const std::size_t e0_128 =
+            mem::prepare_graph_bytes(40, true, true, p128, {}, {.dual_dispatch = false});
+        SEPPIA_TEST_CHECK(e0_48 >= e0_32);
+        SEPPIA_TEST_CHECK(e0_64 >= e0_48);
+        SEPPIA_TEST_CHECK(e0_128 >= e0_64);
+        if (slots <= 2) {
+            SEPPIA_TEST_EQ(e0_48, e0_32);
+            SEPPIA_TEST_EQ(e0_128, e0_32);
+        } else if (slots == 4) {
+            SEPPIA_TEST_CHECK(e0_64 > e0_48);
+            SEPPIA_TEST_EQ(e0_128, e0_64);
         } else {
-            SEPPIA_TEST_EQ(e114_48, e114_32);
-            SEPPIA_TEST_EQ(e114_64, e114_32);
-            SEPPIA_TEST_EQ(e114_128, e114_32);
-            if (slots == 32) {
-                SEPPIA_TEST_EQ(e114_128, k_base + k_draft + 114u * k_per_graph);
-            }
+            SEPPIA_TEST_CHECK(e0_128 > e0_64);
+        }
+
+        const std::size_t q_32 =
+            mem::prepare_graph_bytes(40, true, true, p32, q4_prof, {.dual_dispatch = false});
+        const std::size_t q_48 =
+            mem::prepare_graph_bytes(40, true, true, p48, q4_prof, {.dual_dispatch = false});
+        const std::size_t q_64 =
+            mem::prepare_graph_bytes(40, true, true, p64, q4_prof, {.dual_dispatch = false});
+        const std::size_t q_128 =
+            mem::prepare_graph_bytes(40, true, true, p128, q4_prof, {.dual_dispatch = false});
+        SEPPIA_TEST_CHECK(q_48 >= q_32 && q_64 >= q_48 && q_128 >= q_64);
+        if (slots <= 2) {
+            SEPPIA_TEST_EQ(q_128, q_32);
         }
     }
 }
@@ -5974,11 +6235,11 @@ void test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds() {
         }
 
         int resize_kv(const models::KvResizeRequest& req) override {
-            if (req.mode == models::KvResizeMode::clamp_ctx && req.target > 0) {
+            if (req.mode == models::KvResizeMode::clamp_ctx && req.max_ctx_tokens > 0) {
                 const int pt = std::max(1, spec.page_tokens);
                 const int new_max_pages =
-                    (req.target + pt - 1) / pt + std::max(0, req.min_or_tail);
-                max_ctx = std::min(max_ctx, req.target);
+                    (req.max_ctx_tokens + pt - 1) / pt + std::max(0, req.tail_pages);
+                max_ctx = std::min(max_ctx, req.max_ctx_tokens);
                 spec.max_kv_pages = std::min(spec.max_kv_pages, new_max_pages);
                 spec.mapped_kv_pages = std::min(spec.mapped_kv_pages, spec.max_kv_pages);
                 info_.max_ctx_tokens = max_ctx;
@@ -6150,7 +6411,1570 @@ void test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds() {
     }
 }
 
+void test_systemic_class_law3_four_tier_utilization_floors() {
+    auto make_qwen4_fp = [](std::size_t expert_slab_bytes, std::size_t static_dense_bytes) {
+        mem::ModelFootprint fp =
+            make_moe_footprint(40, 256, 8, expert_slab_bytes, static_dense_bytes, 512 * k_mib);
+        fp.num_layers = 40;
+        fp.embed_bytes = 960 * k_mib;
+        fp.supports_embed_host = true;
+        fp.aux_mmap_bytes = 10988 * k_mib;
+        fp.supports_ple_ram = true;
+        fp.warm_graphs = models::qwen4::warm_graph_profile({.has_drafter = true});
+        fp.prefill = {256 * k_mib, 450 * k_mib};
+        fp.decode_scratch_bytes = 420 * k_mib;
+        fp.has_slot_checkpoints = true;
+        fp.bytes_per_slot_state = 63 * k_mib;
+        fp.bytes_per_checkpoint = 63 * k_mib;
+        fp.bytes_per_verify_row = 4 * k_mib;
+        fp.default_kv_format = kv::Format::k8v4;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] = {16, 128 * k_kib, 2 * k_mib};
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 160 * k_kib, 2 * k_mib};
+        fp.drafter.max_neural_slots = 8;
+        fp.drafter.neural_slot_bytes = 16 * k_mib;
+        fp.drafter.choices = {
+            spec::Placement{
+                .format = weights::QuantFormat::int4,
+                .compact_tier = 1,
+                .device_bytes = 635 * k_mib,
+                .load_peak_bytes = 635 * k_mib,
+                .neural_slot_bytes = 16 * k_mib,
+                .max_neural_slots = 8,
+            },
+            spec::Placement{
+                .format = weights::QuantFormat::int4,
+                .compact_tier = 0,
+                .device_bytes = 527 * k_mib,
+                .load_peak_bytes = 527 * k_mib,
+                .neural_slot_bytes = 16 * k_mib,
+                .max_neural_slots = 8,
+            },
+            spec::Placement{
+                .format = weights::QuantFormat::int4,
+                .compact_tier = -1,
+                .device_bytes = 420 * k_mib,
+                .load_peak_bytes = 420 * k_mib,
+                .neural_slot_bytes = 16 * k_mib,
+                .max_neural_slots = 8,
+            },
+        };
+        return fp;
+    };
+
+    const mem::ModelFootprint fp_iq4 = make_qwen4_fp(1664 * k_kib, 1850 * k_mib);
+    const mem::ModelFootprint fp_q4xl = make_qwen4_fp(2098 * k_kib, 2100 * k_mib);
+
+    auto make_req = [](int ctx_tokens, int requested_batch,
+                       std::optional<int> requested_ckpt, int pref_chunk,
+                       std::optional<std::size_t> reserve = std::nullopt,
+                       std::optional<std::size_t> budget = std::nullopt) {
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, ctx_tokens};
+        req.kv_format = kv::Format::k8v4;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.use_cuda_graphs = true;
+        req.max_decode_m = 16;
+        req.preferred_prefill_tokens = pref_chunk;
+        req.kv_host_mode = tier::HostMode::disabled;
+        req.vram_reserve_bytes = reserve;
+        req.vram_budget_bytes = budget;
+        if (requested_batch > 0) {
+            req.max_batch_slots = requested_batch;
+            req.is_max_batch_explicit = true;
+        }
+        req.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+            .max_slots = 64,
+            .recommended_max_slots = 32,
+            .checkpoint_slots = 4,
+            .max_spec_verify_rows = 128,
+            .requested_max_batch_slots = requested_batch,
+            .requested_checkpoint_slots = requested_ckpt,
+            .cache_isolation_enabled = true,
+            .use_multi_slot_spec = true,
+            .max_neural_slots = 8,
+            .max_suffix_slots = 64,
+            .auto_expand_slots = requested_batch == 0,
+            .use_drafter_placement_neural_cap = true,
+        });
+        return req;
+    };
+
+    auto min_planned_slots = [](const mem::MemoryPlan& plan) {
+        int min_slots = 256;
+        for (const auto& lp : plan.expert_layers) {
+            min_slots = std::min(min_slots, lp.primary_vram_slots);
+        }
+        return min_slots;
+    };
+
+    auto total_planned_vram = [](const mem::CardAllocation& c) {
+        return c.static_weights_bytes + c.expert_vram_bytes + c.kv_initial_mapped_bytes +
+               c.scratch_and_graph_bytes;
+    };
+
+    {
+        const mem::HostSnapshot host64 = make_host(64, 52, false);
+        mem::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+        dev24.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs{dev24};
+
+        const mem::MemoryPlan p681 =
+            mem::plan(devs, host64, fp_iq4, make_req(131072, 0, std::nullopt, 4096));
+        assert_plan_conservation(p681, devs, fp_iq4);
+        SEPPIA_TEST_CHECK(p681.pool.max_slots >= 8);
+        SEPPIA_TEST_CHECK(min_planned_slots(p681) >= 252);
+        SEPPIA_TEST_CHECK(p681.drafter_placement.has_value());
+        SEPPIA_TEST_EQ(p681.drafter_placement->compact_tier, 1);
+
+        const std::size_t used_before_fill =
+            p681.cards[0].static_weights_bytes + p681.cards[0].kv_initial_mapped_bytes +
+            p681.cards[0].scratch_and_graph_bytes +
+            static_cast<std::size_t>(40) * static_cast<std::size_t>(8) * (1664 * k_kib);
+        const std::size_t to_full_direct =
+            static_cast<std::size_t>(40) * static_cast<std::size_t>(248) * (1664 * k_kib);
+        models::StartupElasticFillInput fill_in{};
+        fill_in.use_cuda_graphs = true;
+        fill_in.can_become_direct = true;
+        fill_in.num_layers = 40;
+        fill_in.has_drafter = true;
+        fill_in.pool = p681.pool;
+        fill_in.warm_graphs = fp_iq4.warm_graphs;
+        fill_in.graph_pool_bytes = 640 * k_mib;
+        fill_in.spent_graph_bytes = 640 * k_mib;
+        fill_in.extra_resident_verify_pairs = 2;
+        fill_in.bytes_to_full_direct = to_full_direct;
+        fill_in.steady_primary_floor_bytes = mem::steady_floor_bytes(false, 24 * k_gib);
+        fill_in.cur_free_bytes = mem::sat_sub(23 * k_gib, used_before_fill);
+        fill_in.cur_owned_bytes = used_before_fill;
+        const models::StartupElasticFillPlan fill_plan =
+            models::plan_startup_elastic_fill(fill_in);
+        SEPPIA_TEST_CHECK(fill_plan.allow_direct);
+
+        const mem::MemoryPlan base_solo =
+            mem::plan(devs, host64, fp_iq4, make_req(131072, 1, 0, 4096));
+        assert_plan_conservation(base_solo, devs, fp_iq4);
+        SEPPIA_TEST_EQ(base_solo.drafter_placement->compact_tier, 1);
+        const std::size_t tight_cap = total_planned_vram(base_solo.cards[0]) + 32 * k_mib;
+
+        const mem::MemoryPlan p703_implicit =
+            mem::plan(devs, host64, fp_iq4,
+                      make_req(131072, 1, std::nullopt, 4096, std::size_t{0}, tight_cap));
+        assert_plan_conservation(p703_implicit, devs, fp_iq4);
+        SEPPIA_TEST_CHECK(p703_implicit.drafter_placement.has_value());
+        SEPPIA_TEST_EQ(p703_implicit.drafter_placement->compact_tier, 1);
+        SEPPIA_TEST_EQ(p703_implicit.pool.max_slots, 1);
+
+        const mem::MemoryPlan p703_explicit =
+            mem::plan(devs, host64, fp_iq4,
+                      make_req(131072, 1, 1, 4096, std::size_t{0}, tight_cap));
+        assert_plan_conservation(p703_explicit, devs, fp_iq4);
+        SEPPIA_TEST_EQ(p703_explicit.pool.checkpoint_slots, 1);
+    }
+
+    {
+        const mem::HostSnapshot host64_win = make_host(64, 52, true);
+        mem::DeviceSnapshot dev24_wddm = make_dev(0, 24, 23, true, false, true);
+        dev24_wddm.nvml_free_bytes = 23 * k_gib;
+        dev24_wddm.cuda_free_bytes = 16 * k_gib;
+        dev24_wddm.has_nvml_free = true;
+        dev24_wddm.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs{dev24_wddm};
+
+        struct WddmFlagCase {
+            std::optional<std::size_t> reserve;
+            std::optional<std::size_t> budget;
+        };
+        const std::array<WddmFlagCase, 3> cases{{
+            {std::nullopt, std::nullopt},
+            {1280 * k_mib, std::nullopt},
+            {768 * k_mib, 23 * k_gib},
+        }};
+        for (const WddmFlagCase& c : cases) {
+            const mem::MemoryPlan p704 = mem::plan(
+                devs, host64_win, fp_iq4, make_req(131072, 0, std::nullopt, 4096, c.reserve, c.budget));
+            assert_plan_conservation(p704, devs, fp_iq4);
+            SEPPIA_TEST_CHECK(min_planned_slots(p704) >= 230);
+            const std::size_t used = total_planned_vram(p704.cards[0]);
+            SEPPIA_TEST_CHECK(used * 100u >= (24 * k_gib) * 85u);
+        }
+
+        const mem::MemoryPlan p717 =
+            mem::plan(devs, host64_win, fp_q4xl, make_req(131072, 1, std::nullopt, 4096));
+        assert_plan_conservation(p717, devs, fp_q4xl);
+        SEPPIA_TEST_CHECK(min_planned_slots(p717) >= 200);
+    }
+
+    for (const bool is_wddm : {false, true}) {
+        const mem::HostSnapshot host64 = make_host(64, 52, is_wddm);
+        mem::DeviceSnapshot dev32 = make_dev(0, 32, 31, is_wddm, false, true);
+        dev32.facts.cc_major = 12;
+        dev32.facts.cc_minor = 0;
+        dev32.nvml_free_bytes = 31 * k_gib;
+        dev32.cuda_free_bytes = is_wddm ? 24 * k_gib : 31 * k_gib;
+        dev32.has_nvml_free = true;
+        dev32.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs{dev32};
+
+        const mem::MemoryPlan p5090 =
+            mem::plan(devs, host64, fp_iq4, make_req(131072, 0, std::nullopt, 8192));
+        assert_plan_conservation(p5090, devs, fp_iq4);
+        SEPPIA_TEST_EQ(min_planned_slots(p5090), 256);
+        SEPPIA_TEST_CHECK(p5090.drafter_placement.has_value());
+        SEPPIA_TEST_EQ(p5090.drafter_placement->compact_tier, 1);
+        SEPPIA_TEST_CHECK(p5090.pool.checkpoint_slots >= 1);
+        SEPPIA_TEST_CHECK(p5090.pool.max_slots >= 16);
+    }
+
+    {
+        const mem::HostSnapshot host128 = make_host(128, 108, false);
+        mem::DeviceSnapshot dev96 = make_dev(0, 96, 94, false, false, true);
+        dev96.facts.cc_major = 12;
+        dev96.facts.cc_minor = 0;
+        dev96.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs{dev96};
+
+        const mem::MemoryPlan p6000 =
+            mem::plan(devs, host128, fp_q4xl, make_req(131072, 0, std::nullopt, 16384));
+        assert_plan_conservation(p6000, devs, fp_q4xl);
+        SEPPIA_TEST_CHECK(!p6000.has_spilled_experts);
+        SEPPIA_TEST_EQ(p6000.expert_backing, mem::ExpertBacking::none);
+        SEPPIA_TEST_CHECK(!p6000.expert_layers.empty() && !p6000.expert_layers[0].is_elastic);
+        SEPPIA_TEST_CHECK(p6000.drafter_placement.has_value());
+        SEPPIA_TEST_EQ(p6000.drafter_placement->compact_tier, 1);
+        SEPPIA_TEST_CHECK(p6000.pool.checkpoint_slots >= 1);
+        SEPPIA_TEST_EQ(p6000.pool.prefill_chunk_tokens, 16384);
+        SEPPIA_TEST_EQ(p6000.pool.max_slots, 32);
+    }
+}
+
 }  // namespace
+
+void test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity() {
+    mem::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1760 * k_kib, 2400 * k_mib, 480 * k_mib);
+    fp.embed_bytes = 512 * k_mib;
+    fp.supports_embed_host = true;
+    fp.supports_cpu_miss_compute = true;
+    fp.supports_nvme_experts = false;
+    fp.supports_tier_parking = true;
+    fp.num_layers = 40;
+    fp.decode_scratch_bytes = 256 * k_mib;
+    fp.warm_graphs = models::qwen4::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+    });
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal2)] = {16, 48 * k_kib, 16 * k_mib};
+    fp.default_kv_format = kv::Format::fp8;
+
+    mem::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+    dev24.cuda_free_bytes = 22 * k_gib + 512 * k_mib;
+    dev24.vmm_granularity_bytes = 2 * k_mib;
+    const std::array<mem::DeviceSnapshot, 1> devs24{dev24};
+
+    mem::HostSnapshot host = make_host(128, 96, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    mem::PlanRequest req{};
+    req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+    req.kv_format = kv::Format::seal2;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.use_cuda_graphs = true;
+    req.has_drafter = true;
+    req.is_embed_host = true;
+    req.kv_host_mode = tier::HostMode::disabled;
+    req.spill_mode = SpillMode::gpu;
+    req.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+        .max_slots = 8,
+        .recommended_max_slots = 4,
+        .checkpoint_slots = 1,
+        .max_spec_verify_rows = 128,
+        .max_neural_slots = 4,
+        .auto_expand_slots = true,
+    });
+
+    int prev_slots = 0;
+    for (const double gb : {18.0, 19.0, 20.0, 21.0, 21.5, 22.0, 22.5, 23.0, 23.5, 24.0}) {
+        mem::PlanRequest r = req;
+        r.vram_budget_bytes = static_cast<std::size_t>(gb * static_cast<double>(k_gib));
+        const mem::MemoryPlan p = mem::plan(devs24, host, fp, r);
+        SEPPIA_TEST_CHECK(p.is_feasible);
+        SEPPIA_TEST_CHECK(p.cards[0].expert_slots_total >= prev_slots);
+        prev_slots = p.cards[0].expert_slots_total;
+        if (gb >= 23.5) {
+            SEPPIA_TEST_EQ(p.cards[0].expert_slots_total, 40 * 256);
+            SEPPIA_TEST_CHECK(!p.has_spilled_experts);
+        }
+    }
+
+    for (const std::size_t vram_gib : {std::size_t{80}, std::size_t{96}}) {
+        mem::DeviceSnapshot dev_hi = make_dev(0, vram_gib, vram_gib - 2, false, false, true);
+        dev_hi.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs_hi{dev_hi};
+        const mem::MemoryPlan p_hi = mem::plan(devs_hi, host, fp, req);
+        SEPPIA_TEST_CHECK(p_hi.is_feasible);
+        SEPPIA_TEST_EQ(p_hi.cards[0].expert_slots_total, 40 * 256);
+        SEPPIA_TEST_CHECK(!p_hi.has_spilled_experts);
+        SEPPIA_TEST_EQ(p_hi.pool.max_slots, 4);
+        SEPPIA_TEST_CHECK(!p_hi.expert_layers[0].is_elastic);
+        const std::size_t single_g = mem::prepare_graph_bytes(
+            40, true, true, p_hi.pool, fp.warm_graphs, {.dual_dispatch = false});
+        SEPPIA_TEST_CHECK(p_hi.cards[0].scratch_and_graph_bytes >= single_g);
+    }
+
+    mem::PoolConfig q4_pool{};
+    q4_pool.max_slots = 2;
+    q4_pool.max_spec_verify_rows = 48;
+    q4_pool.neural_slots = 2;
+    const std::size_t q4_single_graph_bytes = mem::prepare_graph_bytes(
+        40, true, true, q4_pool, fp.warm_graphs, {.dual_dispatch = false});
+    const std::size_t q4_dual_graph_bytes = mem::prepare_graph_bytes(
+        40, true, true, q4_pool, fp.warm_graphs, {.dual_dispatch = true});
+    SEPPIA_TEST_CHECK(q4_single_graph_bytes >= 512 * k_mib);
+    SEPPIA_TEST_CHECK(q4_dual_graph_bytes > q4_single_graph_bytes);
+
+    const models::Family* ink_fam = models::find_family(models::ArchFamily::inkling2);
+    SEPPIA_TEST_CHECK(ink_fam != nullptr);
+    models::FootprintProbeInput ink_in{};
+    ink_in.config = ink_fam->default_config();
+    ink_in.profile.prefill_chunk_tokens = 2048;
+    const mem::ModelFootprint ink_fp_base = ink_fam->probe_footprint(ink_in);
+    ink_in.has_drafter = true;
+    const mem::ModelFootprint ink_fp_draft = ink_fam->probe_footprint(ink_in);
+    SEPPIA_TEST_EQ(ink_fp_base.warm_graphs.graph_layers, 48);
+    SEPPIA_TEST_EQ(ink_fp_draft.warm_graphs.graph_layers, 48);
+    mem::PoolConfig a5_pool{};
+    a5_pool.max_slots = 14;
+    a5_pool.max_spec_verify_rows = 0;
+    const std::size_t a5_base_graph_bytes = mem::prepare_graph_bytes(
+        24, true, false, a5_pool, ink_fp_base.warm_graphs, {.dual_dispatch = false});
+    mem::PoolConfig a5_draft_pool = a5_pool;
+    a5_draft_pool.max_spec_verify_rows = 48;
+    a5_draft_pool.neural_slots = 8;
+    const std::size_t a5_draft_graph_bytes = mem::prepare_graph_bytes(
+        24, true, true, a5_draft_pool, ink_fp_draft.warm_graphs, {.dual_dispatch = false});
+    SEPPIA_TEST_CHECK(a5_base_graph_bytes >= 110 * k_mib);
+    SEPPIA_TEST_EQ(a5_base_graph_bytes,
+                   mem::k_prepare_graph_context_baseline_bytes +
+                       std::size_t{48} * mem::count_warm_graphs(ink_fp_base.warm_graphs, a5_pool, false) *
+                           mem::k_prepare_graph_per_layer_per_graph_bytes);
+    SEPPIA_TEST_CHECK(a5_draft_graph_bytes > a5_base_graph_bytes);
+}
+
+void test_dynamic_vision_pin_dual_dispatch_and_tight_12g_ple_regimes() {
+    {
+        mem::ModelFootprint fp{};
+        fp.num_layers = 4;
+        fp.static_dense_bytes = 2 * k_gib;
+        fp.embed_bytes = 256 * k_mib;
+        fp.lm_head_bytes = 256 * k_mib;
+        fp.decode_scratch_bytes = 128 * k_mib;
+        fp.prefill = mem::WorkingSet{256 * k_mib};
+        fp.vision_bytes = 512 * k_mib;
+        fp.vision_dynamic_peak_bytes = 512 * k_mib;
+        fp.supports_tier_parking = true;
+        fp.default_kv_format = kv::Format::fp8;
+        for (std::size_t i = 0; i < kv::k_format_count; ++i) fp.kv_fallback[i] = kv::Format::fp8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 256 * k_kib, 0};
+        for (int l = 0; l < 4; ++l) {
+            fp.moe_layers.push_back(mem::LayerExpertFootprint{
+                .layer = l, .experts = 16, .top_k = 2, .expert_slab_bytes = 64 * k_mib});
+        }
+
+        mem::DeviceSnapshot dev = make_dev(0, 16, 15, false, false, true);
+        dev.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs{dev};
+        const mem::HostSnapshot host = make_host(16, 6);
+
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 32768};
+        req.kv_format = kv::Format::fp8;
+        req.kv_grow = true;
+        req.vision_preference = gpu::VisionPreference::dynamic;
+        req.kv_host_mode = tier::HostMode::auto_size;
+
+        const mem::MemoryPlan p_dyn = mem::plan(devs, host, fp, req);
+        SEPPIA_TEST_CHECK(p_dyn.is_feasible);
+        SEPPIA_TEST_EQ(p_dyn.vision_mode, gpu::VisionMode::dynamic);
+
+        mem::ModelFootprint fp_no_vis = fp;
+        fp_no_vis.vision_bytes = 0;
+        fp_no_vis.vision_dynamic_peak_bytes = 0;
+        req.vision_preference = gpu::VisionPreference::off;
+        const mem::MemoryPlan p_off = mem::plan(devs, host, fp_no_vis, req);
+        SEPPIA_TEST_CHECK(p_off.is_feasible);
+        SEPPIA_TEST_CHECK(p_dyn.host_kv_budget_bytes < p_off.host_kv_budget_bytes);
+    }
+
+    {
+        mem::ModelFootprint fp{};
+        fp.num_layers = 40;
+        fp.static_dense_bytes = 2600 * k_mib;
+        fp.embed_bytes = 900 * k_mib;
+        fp.lm_head_bytes = 400 * k_mib;
+        fp.decode_scratch_bytes = 320 * k_mib;
+        fp.prefill = mem::WorkingSet{320 * k_mib, 640 * k_mib};
+        fp.aliases_prefill_decode_scratch = true;
+        fp.supports_embed_host = true;
+        fp.supports_tier_parking = true;
+        fp.has_slot_checkpoints = true;
+        fp.bytes_per_slot_state = 24 * k_mib;
+        fp.bytes_per_checkpoint = 24 * k_mib;
+        fp.bytes_per_verify_row = 4 * k_mib;
+        fp.default_kv_format = kv::Format::fp8;
+        for (std::size_t i = 0; i < kv::k_format_count; ++i) fp.kv_fallback[i] = kv::Format::fp8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 160 * k_kib, 0};
+        fp.warm_graphs = models::qwen4::warm_graph_profile(
+            {.has_drafter = true, .record_taps = true, .use_trees = true, .has_sparse_attn = true});
+        fp.drafter.storage = mem::WorkingSet{500 * k_mib, 900 * k_mib};
+        fp.drafter.choices = {
+            spec::Placement{.format = weights::QuantFormat::bf16,
+                            .compact_tier = 1,
+                            .device_bytes = 900 * k_mib,
+                            .load_peak_bytes = 900 * k_mib},
+            spec::Placement{.format = weights::QuantFormat::bf16,
+                            .compact_tier = 0,
+                            .device_bytes = 500 * k_mib,
+                            .load_peak_bytes = 500 * k_mib},
+        };
+        fp.moe_layers.reserve(40);
+        for (int l = 0; l < 40; ++l) {
+            fp.moe_layers.push_back(mem::LayerExpertFootprint{
+                .layer = l, .experts = 256, .top_k = 8, .expert_slab_bytes = 1400 * k_kib});
+        }
+
+        mem::DeviceSnapshot dev = make_dev(0, 24, 24, false, false, true);
+        dev.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs{dev};
+        const mem::HostSnapshot host = make_host(64, 48);
+
+        mem::PoolLimits pl{};
+        pl.max_slots = 4;
+        pl.recommended_max_slots = 4;
+        pl.checkpoint_slots = 2;
+        pl.target_active_slots = 1;
+        pl.target_checkpoint_slots = 1;
+        pl.max_spec_verify_rows = 48;
+        pl.max_neural_slots = 4;
+        pl.max_suffix_slots = 4;
+        pl.auto_expand_slots = true;
+
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
+        req.kv_format = kv::Format::fp8;
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.use_cuda_graphs = true;
+        req.pool_limits = pl;
+
+        bool prev_embed_host = true;
+        int prev_compact_tier = 0;
+        for (const double gb : {21.5, 22.0, 22.5, 23.0, 23.5, 24.0}) {
+            mem::PlanRequest r = req;
+            r.vram_budget_bytes = static_cast<std::size_t>(gb * static_cast<double>(k_gib));
+            const mem::MemoryPlan p = mem::plan(devs, host, fp, r);
+            SEPPIA_TEST_CHECK(p.is_feasible);
+            SEPPIA_TEST_CHECK(p.drafter_placement.has_value());
+            if (!prev_embed_host) {
+                SEPPIA_TEST_CHECK(!p.is_embed_host);
+            }
+            if (prev_compact_tier > 0) {
+                SEPPIA_TEST_CHECK(p.drafter_placement->compact_tier >= prev_compact_tier);
+            }
+            prev_embed_host = p.is_embed_host;
+            prev_compact_tier = p.drafter_placement->compact_tier;
+        }
+    }
+
+    {
+        mem::ModelFootprint fp{};
+        fp.num_layers = 40;
+        fp.static_dense_bytes = 2200 * k_mib;
+        fp.embed_bytes = 700 * k_mib;
+        fp.lm_head_bytes = 400 * k_mib;
+        fp.vision_bytes = 440 * k_mib;
+        fp.vision_dynamic_peak_bytes = 440 * k_mib;
+        fp.decode_scratch_bytes = 256 * k_mib;
+        fp.prefill = mem::WorkingSet{256 * k_mib, 512 * k_mib};
+        fp.aliases_prefill_decode_scratch = true;
+        fp.aux_mmap_bytes = 11000 * k_mib;
+        fp.supports_ple_ram = true;
+        fp.supports_embed_host = true;
+        fp.supports_tier_parking = true;
+        fp.has_slot_checkpoints = true;
+        fp.bytes_per_slot_state = 16 * k_mib;
+        fp.bytes_per_checkpoint = 16 * k_mib;
+        fp.bytes_per_verify_row = 4 * k_mib;
+        fp.default_kv_format = kv::Format::fp8;
+        for (std::size_t i = 0; i < kv::k_format_count; ++i) fp.kv_fallback[i] = kv::Format::fp8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 160 * k_kib, 0};
+        fp.warm_graphs = models::qwen4::warm_graph_profile(
+            {.has_drafter = true, .record_taps = true, .use_trees = true, .has_sparse_attn = true});
+        fp.drafter.storage = mem::WorkingSet{500 * k_mib, 500 * k_mib};
+        fp.moe_layers.reserve(40);
+        for (int l = 0; l < 40; ++l) {
+            fp.moe_layers.push_back(mem::LayerExpertFootprint{
+                .layer = l, .experts = 256, .top_k = 8, .expert_slab_bytes = 1704 * k_kib});
+        }
+
+        mem::DeviceSnapshot dev12 = make_dev(0, 12, 12, false, false, true);
+        dev12.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs12{dev12};
+
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 32768};
+        req.kv_format = kv::Format::fp8;
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.use_cuda_graphs = true;
+        req.vision_preference = gpu::VisionPreference::dynamic;
+        req.ple_io = PleIoPreference::auto_pick;
+        req.vram_budget_bytes = 12 * k_gib;
+
+        const auto layer_stats = [](const mem::MemoryPlan& p) {
+            int min_slots = 256;
+            int static_256 = 0;
+            for (const auto& lp : p.expert_layers) {
+                min_slots = std::min(min_slots, lp.primary_vram_slots);
+                if (!lp.is_elastic && lp.primary_vram_slots == 256) ++static_256;
+            }
+            return std::pair{min_slots, static_256};
+        };
+
+        const mem::HostSnapshot host38 = make_host(38, 34);
+        const mem::MemoryPlan p38 = mem::plan(devs12, host38, fp, req);
+        SEPPIA_TEST_CHECK(p38.is_feasible);
+        SEPPIA_TEST_EQ(p38.resolved_ple_io, PleIoPreference::ram);
+        const auto [min38, static38] = layer_stats(p38);
+        SEPPIA_TEST_EQ(static38, 0);
+        SEPPIA_TEST_CHECK(min38 >= 100);
+
+        const mem::HostSnapshot host36 = make_host(36, 30);
+        const mem::MemoryPlan p36 = mem::plan(devs12, host36, fp, req);
+        SEPPIA_TEST_CHECK(p36.is_feasible);
+        SEPPIA_TEST_EQ(p36.resolved_ple_io, PleIoPreference::ram);
+        const auto [min36, static36] = layer_stats(p36);
+        SEPPIA_TEST_CHECK(static36 > 0);
+        SEPPIA_TEST_CHECK(min36 * 4 >= min38 * 3);
+
+        const mem::HostSnapshot host24 = make_host(64, 24);
+        const mem::MemoryPlan p24 = mem::plan(devs12, host24, fp, req);
+        SEPPIA_TEST_CHECK(p24.is_feasible);
+        SEPPIA_TEST_EQ(p24.resolved_ple_io, PleIoPreference::mmap);
+        const auto [min24, static24] = layer_stats(p24);
+        SEPPIA_TEST_EQ(static24, 0);
+        SEPPIA_TEST_CHECK(min24 >= 100);
+    }
+}
+
+void test_candidate_warm_graph_pricing_dual_dispatch_and_qwen35_mtp() {
+    const mem::PoolConfig verify_pool{
+        .max_slots = 4,
+        .kv = {.ctx_tokens = 8192, .reserved_pages = 512, .initial_mapped_pages = 512},
+        .max_spec_verify_rows = 48,
+        .neural_slots = 4,
+    };
+
+    const mem::WarmGraphProfile q35_prof = models::qwen35::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = false,
+        .use_trees = false,
+    });
+    SEPPIA_TEST_CHECK(q35_prof.extra_verify_solo_gpu_embed_graphs > 0);
+    SEPPIA_TEST_CHECK(q35_prof.solo_requires_unsealed_kv);
+
+    const std::size_t q35_gpu_unsealed = mem::count_warm_graphs(
+        q35_prof, verify_pool, true, {.embed_on_host = false, .kv_is_sealed = false});
+    const std::size_t q35_host_unsealed = mem::count_warm_graphs(
+        q35_prof, verify_pool, true, {.embed_on_host = true, .kv_is_sealed = false});
+    const std::size_t q35_gpu_sealed = mem::count_warm_graphs(
+        q35_prof, verify_pool, true, {.embed_on_host = false, .kv_is_sealed = true});
+    SEPPIA_TEST_EQ(q35_gpu_unsealed,
+                   q35_host_unsealed +
+                       static_cast<std::size_t>(q35_prof.extra_verify_solo_gpu_embed_graphs));
+    SEPPIA_TEST_EQ(q35_gpu_sealed, q35_host_unsealed);
+
+    const std::size_t q35_gpu_bytes = mem::prepare_graph_bytes(
+        40, true, true, verify_pool, q35_prof,
+        {.dual_dispatch = false, .embed_on_host = false, .kv_is_sealed = false});
+    const std::size_t q35_host_bytes = mem::prepare_graph_bytes(
+        40, true, true, verify_pool, q35_prof,
+        {.dual_dispatch = false, .embed_on_host = true, .kv_is_sealed = false});
+    SEPPIA_TEST_CHECK(q35_gpu_bytes > q35_host_bytes);
+
+    const mem::WarmGraphProfile mg_prof = models::muse_glimmer::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+    });
+    SEPPIA_TEST_CHECK(mg_prof.extra_verify_solo_gpu_embed_graphs > 0);
+    SEPPIA_TEST_CHECK(!mg_prof.solo_requires_unsealed_kv);
+    SEPPIA_TEST_CHECK(
+        mem::count_warm_graphs(mg_prof, verify_pool, true,
+                               {.embed_on_host = false, .kv_is_sealed = true}) >
+        mem::count_warm_graphs(mg_prof, verify_pool, true,
+                               {.embed_on_host = true, .kv_is_sealed = true}));
+
+    const mem::WarmGraphProfile nc_prof = models::nemochonk::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .has_sparse_attn = true,
+    });
+    SEPPIA_TEST_CHECK(nc_prof.extra_verify_solo_gpu_embed_graphs > 0);
+    SEPPIA_TEST_CHECK(
+        mem::count_warm_graphs(nc_prof, verify_pool, true,
+                               {.embed_on_host = false, .kv_is_sealed = false}) >
+        mem::count_warm_graphs(nc_prof, verify_pool, true,
+                               {.embed_on_host = true, .kv_is_sealed = false}));
+
+    const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
+    SEPPIA_TEST_CHECK(q35_fam != nullptr);
+    models::FootprintProbeInput q35_in{};
+    q35_in.config = q35_fam->default_config();
+    q35_in.config.has_mtp = true;
+    q35_in.facts.vram_bytes = 24 * k_gib;
+    q35_in.facts.has_fp8 = true;
+    q35_in.profile.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
+    q35_in.has_drafter = false;
+    const mem::ModelFootprint q35_no_draft = q35_fam->probe_footprint(q35_in);
+    q35_in.has_drafter = true;
+    const mem::ModelFootprint q35_with_draft = q35_fam->probe_footprint(q35_in);
+    const mem::WarmGraphProfile q35_tree_prof = models::qwen35::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+    });
+    SEPPIA_TEST_EQ(q35_with_draft.warm_graphs.extra_verify_solo_gpu_embed_graphs,
+                   q35_tree_prof.extra_verify_solo_gpu_embed_graphs);
+    SEPPIA_TEST_CHECK(q35_with_draft.warm_graphs.solo_requires_unsealed_kv);
+    SEPPIA_TEST_EQ(q35_no_draft.warm_graphs.extra_verify_solo_gpu_embed_graphs, 0);
+
+    mem::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1760 * k_kib, 2400 * k_mib, 480 * k_mib);
+    fp.embed_bytes = 512 * k_mib;
+    fp.supports_embed_host = true;
+    fp.supports_cpu_miss_compute = true;
+    fp.supports_tier_parking = true;
+    fp.num_layers = 40;
+    fp.decode_scratch_bytes = 256 * k_mib;
+    fp.warm_graphs = models::qwen4::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+    });
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+
+    mem::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+    dev24.vmm_granularity_bytes = 2 * k_mib;
+    const std::array<mem::DeviceSnapshot, 1> devs24{dev24};
+    mem::HostSnapshot host = make_host(128, 96, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    mem::PlanRequest req{};
+    req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.use_cuda_graphs = true;
+    req.has_drafter = true;
+    req.is_embed_host = true;
+    req.kv_host_mode = tier::HostMode::disabled;
+    req.spill_mode = SpillMode::gpu;
+    req.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+        .max_slots = 4,
+        .recommended_max_slots = 4,
+        .checkpoint_slots = 1,
+        .max_spec_verify_rows = 48,
+        .max_neural_slots = 4,
+        .auto_expand_slots = true,
+    });
+    const mem::MemoryPlan elastic_plan = mem::plan(devs24, host, fp, req);
+    SEPPIA_TEST_CHECK(elastic_plan.is_feasible);
+    if (!elastic_plan.has_spilled_experts &&
+        elastic_plan.pool.kv.reserved_pages > elastic_plan.pool.kv.initial_mapped_pages) {
+        SEPPIA_TEST_CHECK(elastic_plan.allow_dual_dispatch);
+    }
+}
+
+void test_m7_kv_resident_ranking_dual_dispatch_squeeze_and_fill_headroom() {
+    {
+        mem::ChoiceRank kv_res{};
+        kv_res.ctx_tokens = 1048576;
+        kv_res.profile_order = 0;
+        kv_res.protected_work[0] = 4096;
+        kv_res.protected_work[1] = 4;
+        kv_res.protected_work[2] = 1;
+        kv_res.protected_work[3] = 128;
+        kv_res.protected_work[4] = 4;
+        kv_res.protected_work[5] = 4;
+        kv_res.protected_work[6] = 512;
+        kv_res.uses_kv_resident = true;
+        kv_res.is_fully_resident = true;
+        kv_res.tier_order = 0;
+
+        mem::ChoiceRank vmm = kv_res;
+        vmm.uses_kv_resident = false;
+        vmm.protected_work[3] = 64;
+        vmm.protected_work[4] = 2;
+        vmm.protected_work[5] = 2;
+        vmm.protected_work[6] = 256;
+        vmm.is_fully_resident = false;
+        vmm.tier_order = 3;
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(vmm, kv_res), 1);
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(kv_res, vmm), -1);
+
+        mem::ChoiceRank vmm_fewer_slots = vmm;
+        vmm_fewer_slots.protected_work[1] = 3;
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(vmm_fewer_slots, kv_res), -1);
+
+        mem::ChoiceRank vmm_smaller_chunk = vmm;
+        vmm_smaller_chunk.protected_work[0] = 2048;
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(vmm_smaller_chunk, kv_res), -1);
+
+        for (const int w_ctx : {65536, 1048576}) {
+            for (const std::size_t w_prof : {std::size_t{0}, std::size_t{1}}) {
+                for (const bool w_kv_res : {false, true}) {
+                    for (const bool w_full : {false, true}) {
+                        for (const std::size_t w_tier : {std::size_t{1}, std::size_t{2}}) {
+                            mem::ChoiceRank winner{};
+                            winner.ctx_tokens = w_ctx;
+                            winner.profile_order = w_prof;
+                            winner.protected_work[0] = 4096;
+                            winner.protected_work[1] = 4;
+                            winner.protected_work[2] = 1;
+                            winner.protected_work[3] = 128;
+                            winner.uses_kv_resident = w_kv_res;
+                            winner.is_fully_resident = w_full;
+                            winner.tier_order = w_tier;
+                            winner.has_pinned_host_table = true;
+
+                            for (const int ub_ctx : {65536, 1048576}) {
+                                for (const std::size_t ub_prof : {std::size_t{0}, std::size_t{1}}) {
+                                    for (const bool can_beat_pw : {false, true}) {
+                                        for (const bool must_kv_res : {false, true}) {
+                                            for (const bool can_full : {false, true}) {
+                                                for (const bool can_promote : {false, true}) {
+                                                    mem::ChoiceUpperBound ub{};
+                                                    ub.max_ctx_tokens = ub_ctx;
+                                                    ub.min_profile_order = ub_prof;
+                                                    ub.can_beat_protected_work = can_beat_pw;
+                                                    ub.must_use_kv_resident = must_kv_res;
+                                                    ub.can_be_fully_resident = can_full;
+                                                    ub.min_tier_order = 3;
+                                                    ub.can_promote_direct_elastic_gpu = can_promote;
+                                                    ub.can_have_pinned_host_table = true;
+
+                                                    for (const bool c_kv_res : {false, true}) {
+                                                        if (must_kv_res && !c_kv_res) continue;
+                                                        for (const int c_vrows : {64, 128, 256}) {
+                                                            if (!can_beat_pw && c_vrows > 128) continue;
+                                                            mem::ChoiceRank cand = winner;
+                                                            cand.ctx_tokens = ub_ctx;
+                                                            cand.profile_order = ub_prof;
+                                                            if (can_beat_pw) cand.protected_work[1] = 5;
+                                                            cand.protected_work[3] = c_vrows;
+                                                            cand.uses_kv_resident = c_kv_res;
+                                                            cand.is_fully_resident = can_full;
+                                                            cand.tier_order =
+                                                                can_promote ? std::size_t{1}
+                                                                            : std::size_t{3};
+                                                            if (mem::compare_choice_rank(cand, winner) >=
+                                                                0) {
+                                                                SEPPIA_TEST_CHECK(
+                                                                    mem::can_outrank(ub, winner));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    auto make_m7_fp = []() {
+        mem::ModelFootprint fp = make_sparse_moe_footprint(
+            40, 10, 256, 8, 1664 * k_kib, 4, 512, 8 * k_kib, 8 * k_kib, 1 * k_kib, 512,
+            1850 * k_mib);
+        fp.embed_bytes = 960 * k_mib;
+        fp.lm_head_bytes = 512 * k_mib;
+        fp.vision_bytes = 440 * k_mib;
+        fp.vision_dynamic_peak_bytes = 440 * k_mib;
+        fp.aux_mmap_bytes = 10988 * k_mib;
+        fp.supports_embed_host = true;
+        fp.supports_ple_ram = true;
+        fp.supports_tier_parking = true;
+        fp.supports_cpu_miss_compute = true;
+        fp.decode_scratch_bytes = 320 * k_mib;
+        fp.prefill = mem::WorkingSet{256 * k_mib, 450 * k_mib};
+        fp.aliases_prefill_decode_scratch = true;
+        fp.bytes_per_slot_state = 24 * k_mib;
+        fp.bytes_per_checkpoint = 24 * k_mib;
+        fp.bytes_per_verify_row = 4 * k_mib;
+        fp.default_kv_format = kv::Format::k8v4;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] =
+            mem::KvFormatFootprint::layered(16, 10, 8 * k_kib, 4 * k_kib, 1 * k_kib, 512);
+        fp.warm_graphs = models::qwen4::warm_graph_profile({
+            .has_drafter = true,
+            .record_taps = true,
+            .use_trees = true,
+            .has_sparse_attn = true,
+        });
+        fp.drafter.max_neural_slots = 4;
+        fp.drafter.neural_slot_bytes = 16 * k_mib;
+        fp.drafter.storage = mem::WorkingSet{420 * k_mib, 635 * k_mib};
+        fp.drafter.choices = {
+            spec::Placement{
+                .format = weights::QuantFormat::int4,
+                .compact_tier = 1,
+                .device_bytes = 635 * k_mib,
+                .load_peak_bytes = 635 * k_mib,
+                .neural_slot_bytes = 16 * k_mib,
+                .max_neural_slots = 4,
+            },
+            spec::Placement{
+                .format = weights::QuantFormat::int4,
+                .compact_tier = 0,
+                .device_bytes = 527 * k_mib,
+                .load_peak_bytes = 527 * k_mib,
+                .neural_slot_bytes = 16 * k_mib,
+                .max_neural_slots = 4,
+            },
+        };
+        return fp;
+    };
+
+    const mem::ModelFootprint m7_fp = make_m7_fp();
+    mem::HostSnapshot host = make_host(128, 96, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    mem::PlanRequest m7_req{};
+    m7_req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+    m7_req.kv_format = kv::Format::k8v4;
+    m7_req.is_kv_format_explicit = true;
+    m7_req.kv_grow = true;
+    m7_req.has_drafter = true;
+    m7_req.use_cuda_graphs = true;
+    m7_req.max_decode_m = 16;
+    m7_req.preferred_prefill_tokens = 4096;
+    m7_req.is_max_batch_explicit = true;
+    m7_req.max_batch_slots = 4;
+    m7_req.vision_preference = gpu::VisionPreference::auto_pick;
+    m7_req.kv_host_mode = tier::HostMode::auto_size;
+    m7_req.kv_resident_mode = gpu::KvResidentMode::auto_pick;
+    m7_req.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+        .max_slots = 4,
+        .recommended_max_slots = 4,
+        .checkpoint_slots = 4,
+        .max_spec_verify_rows = 128,
+        .requested_max_batch_slots = 4,
+        .requested_checkpoint_slots = 1,
+        .cache_isolation_enabled = true,
+        .use_multi_slot_spec = true,
+        .max_neural_slots = 4,
+        .max_suffix_slots = 4,
+        .auto_expand_slots = false,
+        .use_drafter_placement_neural_cap = true,
+    });
+
+    for (const std::size_t budget_gib : {std::size_t{23}, std::size_t{24}}) {
+        for (const std::size_t proc_mib :
+             {std::size_t{200}, std::size_t{300}, std::size_t{400}, std::size_t{500},
+              std::size_t{600}}) {
+            mem::DeviceSnapshot dev = make_dev(0, 24, 24, false, false, true);
+            dev.cuda_free_bytes = (24 * k_gib) - (proc_mib * k_mib);
+            dev.vmm_granularity_bytes = 2 * k_mib;
+            dev.facts.can_map_host_memory = true;
+            const std::array<mem::DeviceSnapshot, 1> devs{dev};
+
+            mem::PlanRequest r = m7_req;
+            r.vram_budget_bytes = (budget_gib * k_gib) - (proc_mib * k_mib);
+            const mem::MemoryPlan p = mem::plan(devs, host, m7_fp, r);
+            SEPPIA_TEST_CHECK(p.is_feasible);
+            SEPPIA_TEST_CHECK(!p.uses_kv_resident());
+            SEPPIA_TEST_EQ(p.resident_pages, 0);
+            SEPPIA_TEST_CHECK(p.host_kv_budget_bytes > 0);
+            SEPPIA_TEST_EQ(p.pool.kv.ctx_tokens, 1048576);
+            SEPPIA_TEST_EQ(p.pool.max_slots, 4);
+        }
+    }
+
+    {
+        mem::ModelFootprint sq_fp = m7_fp;
+        sq_fp.kv_resident.supported = false;
+        sq_fp.vision_bytes = 0;
+        sq_fp.vision_dynamic_peak_bytes = 0;
+        sq_fp.aux_mmap_bytes = 0;
+        sq_fp.supports_ple_ram = false;
+        sq_fp.drafter.choices = {m7_fp.drafter.choices.front()};
+
+        mem::DeviceSnapshot dev24 = make_dev(0, 24, 24, false, false, true);
+        dev24.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs24{dev24};
+
+        mem::PlanRequest sq_req = m7_req;
+        sq_req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 524288};
+        sq_req.is_embed_host = true;
+        sq_req.kv_host_mode = tier::HostMode::disabled;
+        sq_req.vision_preference = gpu::VisionPreference::off;
+        sq_req.spill_mode = SpillMode::gpu;
+        sq_req.vram_reserve_bytes = 0;
+
+        const mem::MemoryPlan roomy = mem::plan(devs24, host, sq_fp, sq_req);
+        SEPPIA_TEST_CHECK(roomy.is_feasible);
+        SEPPIA_TEST_CHECK(!roomy.has_spilled_experts);
+        SEPPIA_TEST_CHECK(!roomy.expert_layers.empty() && roomy.expert_layers[0].is_elastic);
+        SEPPIA_TEST_CHECK(roomy.allow_dual_dispatch);
+        SEPPIA_TEST_EQ(roomy.pool.max_spec_verify_rows, 128);
+
+        const std::size_t dual_g = mem::prepare_graph_bytes(
+            sq_fp.num_layers, true, true, roomy.pool, sq_fp.warm_graphs,
+            {.dual_dispatch = true, .embed_on_host = true, .kv_is_sealed = false});
+        const std::size_t single_g = mem::prepare_graph_bytes(
+            sq_fp.num_layers, true, true, roomy.pool, sq_fp.warm_graphs,
+            {.dual_dispatch = false, .embed_on_host = true, .kv_is_sealed = false});
+        SEPPIA_TEST_CHECK(dual_g > single_g);
+
+        const std::size_t roomy_total = roomy.cards[0].static_weights_bytes +
+                                        roomy.cards[0].expert_vram_bytes +
+                                        roomy.cards[0].kv_initial_mapped_bytes +
+                                        roomy.cards[0].scratch_and_graph_bytes;
+        const std::size_t single_total = roomy_total - (dual_g - single_g);
+        mem::PlanRequest tight_req = sq_req;
+        tight_req.vram_budget_bytes = single_total + 128 * k_mib;
+        const mem::MemoryPlan tight = mem::plan(devs24, host, sq_fp, tight_req);
+        SEPPIA_TEST_CHECK(tight.is_feasible);
+        SEPPIA_TEST_CHECK(!tight.has_spilled_experts);
+        SEPPIA_TEST_CHECK(!tight.allow_dual_dispatch);
+        SEPPIA_TEST_EQ(tight.pool.max_slots, 4);
+        SEPPIA_TEST_EQ(tight.pool.max_spec_verify_rows, 128);
+        SEPPIA_TEST_EQ(tight.pool.neural_slots, 4);
+    }
+
+    {
+        mem::DeviceSnapshot dev18 = make_dev(0, 24, 24, false, false, true);
+        dev18.vmm_granularity_bytes = 2 * k_mib;
+        dev18.facts.can_map_host_memory = true;
+        const std::array<mem::DeviceSnapshot, 1> devs18{dev18};
+
+        mem::PlanRequest kr_req = m7_req;
+        kr_req.kv_format = kv::Format::int8;
+        kr_req.is_max_batch_explicit = true;
+        kr_req.max_batch_slots = 1;
+        kr_req.kv_resident_mode = gpu::KvResidentMode::fixed;
+        kr_req.kv_resident_tokens = 16384;
+        kr_req.vram_budget_bytes = 18 * k_gib;
+        kr_req.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+            .max_slots = 1,
+            .recommended_max_slots = 1,
+            .checkpoint_slots = 1,
+            .max_spec_verify_rows = 16,
+            .requested_max_batch_slots = 1,
+            .requested_checkpoint_slots = 1,
+            .cache_isolation_enabled = true,
+            .use_multi_slot_spec = false,
+            .max_neural_slots = 1,
+            .max_suffix_slots = 1,
+            .auto_expand_slots = false,
+            .use_drafter_placement_neural_cap = true,
+        });
+
+        const mem::MemoryPlan kr_plan = mem::plan(devs18, host, m7_fp, kr_req);
+        SEPPIA_TEST_CHECK(kr_plan.is_feasible);
+        SEPPIA_TEST_CHECK(kr_plan.uses_kv_resident());
+        SEPPIA_TEST_EQ(kr_plan.pool.kv.ctx_tokens, 1048576);
+        SEPPIA_TEST_CHECK(kr_plan.pool.kv.reserved_pages > kr_plan.pool.kv.initial_mapped_pages);
+
+        const std::size_t grow_reserve = mem::kv_resident_grow_vram_bytes(
+            kr_plan, 2 * k_mib, m7_fp.kv_resident, 16, 4096);
+        SEPPIA_TEST_CHECK(grow_reserve > 0);
+
+        const std::size_t steady_floor = mem::steady_floor_bytes(false, 24 * k_gib);
+        const std::size_t cap_bytes = 18 * k_gib;
+        const std::size_t owned_before_fill = cap_bytes - grow_reserve - 512 * k_mib;
+        const std::size_t free_before_fill = steady_floor + grow_reserve + 512 * k_mib;
+
+        models::StartupElasticFillInput fill_in{};
+        fill_in.use_cuda_graphs = true;
+        fill_in.can_become_direct = false;
+        fill_in.num_layers = m7_fp.num_layers;
+        fill_in.has_drafter = true;
+        fill_in.pool = kr_plan.pool;
+        fill_in.warm_graphs = m7_fp.warm_graphs;
+        fill_in.graph_pool_bytes = 512 * k_mib;
+        fill_in.spent_graph_bytes = 512 * k_mib;
+        fill_in.steady_primary_floor_bytes = steady_floor;
+        fill_in.cur_free_bytes = free_before_fill;
+        fill_in.cur_owned_bytes = owned_before_fill;
+        fill_in.budget_cap_bytes = cap_bytes;
+        fill_in.reserved_vram_grow_bytes = grow_reserve;
+
+        const models::StartupElasticFillPlan with_reserve =
+            models::plan_startup_elastic_fill(fill_in);
+        SEPPIA_TEST_CHECK(with_reserve.fill_headroom_bytes >= grow_reserve);
+
+        const std::size_t fill_avail =
+            std::min(mem::sat_sub(free_before_fill, with_reserve.fill_ceilings.floor_bytes),
+                     mem::sat_sub(*with_reserve.fill_ceilings.cap_bytes, owned_before_fill));
+        const std::size_t free_after_fill = free_before_fill - fill_avail;
+        const std::size_t owned_after_fill = owned_before_fill + fill_avail;
+
+        const int step_rows = mem::kv_resident_max_step_rows(
+            kr_plan.pool.max_spec_verify_rows, 16, kr_plan.pool.max_slots);
+        const int reconciled_with = mem::reconcile_pages(mem::ReconcileInput{
+            .planned_reserved_pages = kr_plan.pool.kv.reserved_pages,
+            .initial_mapped_pages = kr_plan.pool.kv.initial_mapped_pages,
+            .free_vram_bytes = free_after_fill,
+            .steady_floor_bytes = steady_floor,
+            .cap_bytes = cap_bytes,
+            .observed_used_bytes = owned_after_fill,
+            .vmm_granularity_bytes = 2 * k_mib,
+            .elastic_reclaimable_bytes = 0,
+            .kv_layout = kr_plan.kv_layout,
+            .uses_kv_resident = true,
+            .resident_pages = kr_plan.resident_pages,
+            .kv_resident = m7_fp.kv_resident,
+            .max_step_rows = step_rows,
+            .prefill_chunk_tokens = std::max(1, kr_plan.pool.prefill_chunk_tokens),
+            .host_pin_headroom_bytes = 64 * k_gib,
+            .host_ram_headroom_bytes = 64 * k_gib,
+            .host_page_bytes = 4096,
+            .is_auto_ctx = true,
+        });
+        SEPPIA_TEST_EQ(reconciled_with, kr_plan.pool.kv.reserved_pages);
+
+        models::StartupElasticFillInput fill_no_reserve = fill_in;
+        fill_no_reserve.reserved_vram_grow_bytes = 0;
+        const models::StartupElasticFillPlan without_reserve =
+            models::plan_startup_elastic_fill(fill_no_reserve);
+        const std::size_t greedy_avail =
+            std::min(mem::sat_sub(free_before_fill, without_reserve.fill_ceilings.floor_bytes),
+                     mem::sat_sub(*without_reserve.fill_ceilings.cap_bytes, owned_before_fill));
+        const int reconciled_without = mem::reconcile_pages(mem::ReconcileInput{
+            .planned_reserved_pages = kr_plan.pool.kv.reserved_pages,
+            .initial_mapped_pages = kr_plan.pool.kv.initial_mapped_pages,
+            .free_vram_bytes = free_before_fill - greedy_avail,
+            .steady_floor_bytes = steady_floor,
+            .cap_bytes = cap_bytes,
+            .observed_used_bytes = owned_before_fill + greedy_avail,
+            .vmm_granularity_bytes = 2 * k_mib,
+            .elastic_reclaimable_bytes = 0,
+            .kv_layout = kr_plan.kv_layout,
+            .uses_kv_resident = true,
+            .resident_pages = kr_plan.resident_pages,
+            .kv_resident = m7_fp.kv_resident,
+            .max_step_rows = step_rows,
+            .prefill_chunk_tokens = std::max(1, kr_plan.pool.prefill_chunk_tokens),
+            .host_pin_headroom_bytes = 64 * k_gib,
+            .host_ram_headroom_bytes = 64 * k_gib,
+            .host_page_bytes = 4096,
+            .is_auto_ctx = true,
+        });
+        SEPPIA_TEST_CHECK(reconciled_without < kr_plan.pool.kv.reserved_pages);
+    }
+}
+
+void test_m5_verify_rows_never_one_and_auto_expand_order() {
+    {
+        mem::MemoryPlan dummy_plan{};
+        dummy_plan.pool.kv.ctx_tokens = 32768;
+        dummy_plan.pool.kv.reserved_pages = 2048;
+        dummy_plan.pool.kv.initial_mapped_pages = 64;
+        const mem::WarmGraphProfile prof = models::qwen4::warm_graph_profile({
+            .has_drafter = true,
+            .record_taps = true,
+            .use_trees = true,
+            .has_sparse_attn = true,
+        });
+        const mem::PoolLimits lim{
+            .max_slots = 8,
+            .recommended_max_slots = 8,
+            .target_active_slots = 2,
+            .checkpoint_slots = 2,
+            .target_checkpoint_slots = 1,
+            .max_spec_verify_rows = 128,
+            .max_neural_slots = 4,
+            .max_suffix_slots = 8,
+            .auto_expand_slots = true,
+            .use_multi_slot_spec = true,
+        };
+        const std::size_t base_graphs =
+            mem::count_warm_graphs(prof, mem::PoolConfig{.max_slots = 1}, true);
+        const std::size_t verify2_graphs = mem::count_warm_graphs(
+            prof, mem::PoolConfig{.max_slots = 1, .max_spec_verify_rows = 2}, true);
+        SEPPIA_TEST_CHECK(verify2_graphs > base_graphs);
+
+        const auto only_base_graphs_fit = [&](const mem::PoolConfig& cand) {
+            return mem::count_warm_graphs(prof, cand, true) <= base_graphs;
+        };
+        const mem::PoolConfig no_verify =
+            mem::pick_pool(lim, dummy_plan, 2048, only_base_graphs_fit, false);
+        SEPPIA_TEST_EQ(no_verify.max_spec_verify_rows, 0);
+    }
+
+    {
+        mem::MemoryPlan dummy_plan{};
+        dummy_plan.pool.kv.ctx_tokens = 65536;
+        dummy_plan.pool.kv.reserved_pages = 4096;
+        dummy_plan.pool.kv.initial_mapped_pages = 128;
+        const mem::WarmGraphProfile prof = models::qwen4::warm_graph_profile({
+            .has_drafter = true,
+            .record_taps = true,
+            .use_trees = true,
+            .has_sparse_attn = true,
+        });
+        const auto graph_cost = [&](const mem::PoolConfig& cand) {
+            return mem::prepare_graph_bytes(40, true, true, cand, prof) +
+                   static_cast<std::size_t>(cand.max_slots) * (24 * k_mib) +
+                   static_cast<std::size_t>(cand.checkpoint_slots) * (24 * k_mib) +
+                   static_cast<std::size_t>(cand.max_spec_verify_rows) * (4 * k_mib);
+        };
+        const mem::PoolConfig solo_v48{
+            .max_slots = 1,
+            .checkpoint_slots = 1,
+            .max_spec_verify_rows = 48,
+            .neural_slots = 1,
+            .suffix_slots = 1,
+        };
+        const mem::PoolConfig two_slot_v48{
+            .max_slots = 2,
+            .checkpoint_slots = 1,
+            .max_spec_verify_rows = 48,
+            .neural_slots = 1,
+            .suffix_slots = 1,
+        };
+        const mem::PoolConfig two_slot_v4{
+            .max_slots = 2,
+            .checkpoint_slots = 1,
+            .max_spec_verify_rows = 4,
+            .neural_slots = 1,
+            .suffix_slots = 1,
+        };
+        const std::size_t c_solo_v48 = graph_cost(solo_v48);
+        const std::size_t c_two_v4 = graph_cost(two_slot_v4);
+        const std::size_t c_two_v48 = graph_cost(two_slot_v48);
+        SEPPIA_TEST_CHECK(c_solo_v48 < c_two_v48);
+        const std::size_t tight_budget = std::max(c_solo_v48, c_two_v4);
+        SEPPIA_TEST_CHECK(tight_budget < c_two_v48);
+
+        const auto tight_accepts = [&](const mem::PoolConfig& cand) {
+            return graph_cost(cand) <= tight_budget;
+        };
+        const mem::PoolLimits auto_lim{
+            .max_slots = 8,
+            .recommended_max_slots = 8,
+            .target_active_slots = 2,
+            .checkpoint_slots = 2,
+            .target_checkpoint_slots = 1,
+            .max_spec_verify_rows = 128,
+            .max_neural_slots = 4,
+            .max_suffix_slots = 8,
+            .auto_expand_slots = true,
+            .use_multi_slot_spec = true,
+        };
+        const mem::PoolConfig auto_pool =
+            mem::pick_pool(auto_lim, dummy_plan, 2048, tight_accepts, false);
+        SEPPIA_TEST_EQ(auto_pool.max_spec_verify_rows, 48);
+        SEPPIA_TEST_EQ(auto_pool.max_slots, 1);
+
+        mem::PoolLimits explicit_lim = auto_lim;
+        explicit_lim.auto_expand_slots = false;
+        const mem::PoolConfig explicit_pool =
+            mem::pick_pool(explicit_lim, dummy_plan, 2048, tight_accepts, false);
+        SEPPIA_TEST_EQ(explicit_pool.max_slots, 2);
+        SEPPIA_TEST_CHECK(explicit_pool.max_spec_verify_rows != 1);
+        SEPPIA_TEST_CHECK(explicit_pool.max_spec_verify_rows < 48);
+
+        const auto roomy_accepts = [](const mem::PoolConfig&) { return true; };
+        const mem::PoolConfig roomy_pool =
+            mem::pick_pool(auto_lim, dummy_plan, 2048, roomy_accepts, false);
+        SEPPIA_TEST_EQ(roomy_pool.max_slots, 8);
+        SEPPIA_TEST_EQ(roomy_pool.max_spec_verify_rows, 128);
+    }
+
+    {
+        mem::ModelFootprint fp =
+            make_moe_footprint(40, 256, 8, 1664 * k_kib, 2200 * k_mib, 512 * k_mib);
+        fp.num_layers = 40;
+        fp.embed_bytes = 960 * k_mib;
+        fp.supports_embed_host = true;
+        fp.supports_tier_parking = true;
+        fp.supports_cpu_miss_compute = true;
+        fp.decode_scratch_bytes = 320 * k_mib;
+        fp.prefill = mem::WorkingSet{256 * k_mib, 450 * k_mib};
+        fp.aliases_prefill_decode_scratch = true;
+        fp.has_slot_checkpoints = true;
+        fp.bytes_per_slot_state = 24 * k_mib;
+        fp.bytes_per_checkpoint = 24 * k_mib;
+        fp.bytes_per_verify_row = 4 * k_mib;
+        fp.default_kv_format = kv::Format::int8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 160 * k_kib, 0};
+        fp.warm_graphs = models::qwen4::warm_graph_profile({
+            .has_drafter = true,
+            .record_taps = true,
+            .use_trees = true,
+            .has_sparse_attn = true,
+        });
+        fp.drafter.max_neural_slots = 4;
+        fp.drafter.neural_slot_bytes = 16 * k_mib;
+        fp.drafter.storage = mem::WorkingSet{500 * k_mib, 500 * k_mib};
+
+        mem::HostSnapshot host = make_host(128, 96, false);
+        host.supports_avx2 = true;
+        host.usable_physical_cores = 16;
+
+        const mem::PoolLimits auto_lim = mem::make_pool_limits(mem::PoolLimitsInput{
+            .max_slots = 8,
+            .recommended_max_slots = 8,
+            .checkpoint_slots = 2,
+            .max_spec_verify_rows = 128,
+            .requested_max_batch_slots = 0,
+            .cache_isolation_enabled = true,
+            .use_multi_slot_spec = true,
+            .max_neural_slots = 4,
+            .max_suffix_slots = 8,
+            .auto_expand_slots = true,
+        });
+
+        for (const std::size_t gpu_gib : {std::size_t{24}, std::size_t{32}, std::size_t{96}}) {
+            mem::DeviceSnapshot dev = make_dev(0, gpu_gib, gpu_gib, false, false, true);
+            dev.vmm_granularity_bytes = 2 * k_mib;
+            const std::array<mem::DeviceSnapshot, 1> devs{dev};
+
+            for (std::size_t budget_mib = 16 * 1024; budget_mib <= 24 * 1024; budget_mib += 256) {
+                mem::PlanRequest req{};
+                req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+                req.kv_format = kv::Format::int8;
+                req.is_kv_format_explicit = true;
+                req.kv_grow = true;
+                req.has_drafter = true;
+                req.use_cuda_graphs = true;
+                req.max_decode_m = 16;
+                req.preferred_prefill_tokens = 2048;
+                req.kv_host_mode = tier::HostMode::disabled;
+                req.spill_mode = SpillMode::gpu;
+                req.vram_budget_bytes = budget_mib * k_mib;
+                req.pool_limits = auto_lim;
+
+                const mem::MemoryPlan p = mem::plan(devs, host, fp, req);
+                if (!p.is_feasible) continue;
+                SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows != 1);
+                if (p.pool.max_spec_verify_rows > 0) {
+                    SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= 2);
+                    mem::PoolConfig zero_verify = p.pool;
+                    zero_verify.max_spec_verify_rows = 0;
+                    const mem::GraphCostFlags gflags{
+                        .embed_on_host = p.is_embed_host,
+                        .kv_is_sealed = kv::is_sealed(p.resolved_kv_format),
+                    };
+                    SEPPIA_TEST_CHECK(
+                        mem::count_warm_graphs(fp.warm_graphs, p.pool, true, gflags) >
+                        mem::count_warm_graphs(fp.warm_graphs, zero_verify, true, gflags));
+                }
+                if (p.pool.max_slots >= 2 && p.pool.max_spec_verify_rows > 0) {
+                    SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= 48);
+                }
+            }
+        }
+    }
+}
+
+void test_direct_dispatch_ranking_and_no_squeeze_auto_expand() {
+    {
+        mem::ChoiceRank dual_off{};
+        dual_off.ctx_tokens = 1048576;
+        dual_off.profile_order = 0;
+        dual_off.protected_work[0] = 4096;
+        dual_off.protected_work[1] = 1;
+        dual_off.protected_work[2] = 2;
+        dual_off.protected_work[3] = 48;
+        dual_off.uses_kv_resident = false;
+        dual_off.is_fully_resident = true;
+        dual_off.tier_order = 1;
+        dual_off.has_pinned_host_table = true;
+        dual_off.allows_direct_dispatch = false;
+        dual_off.working_set_order = 0;
+        dual_off.resident_experts = 10240;
+        dual_off.active_slots = 4;
+        dual_off.upgrade_order = 0;
+        dual_off.checkpoint_slots = 2;
+
+        mem::ChoiceRank dual_on = dual_off;
+        dual_on.allows_direct_dispatch = true;
+        dual_on.working_set_order = 1;
+        dual_on.active_slots = 2;
+        dual_on.upgrade_order = 2;
+        dual_on.checkpoint_slots = 1;
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(dual_on, dual_off), 1);
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(dual_off, dual_on), -1);
+
+        mem::ChoiceRank spilled_direct = dual_on;
+        spilled_direct.is_fully_resident = false;
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(dual_off, spilled_direct), 1);
+
+        mem::ChoiceRank unpinned_direct = dual_on;
+        unpinned_direct.has_pinned_host_table = false;
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(dual_off, unpinned_direct), 1);
+
+        mem::ChoiceUpperBound ub_direct{};
+        ub_direct.max_ctx_tokens = 1048576;
+        ub_direct.min_profile_order = 0;
+        ub_direct.can_beat_protected_work = false;
+        ub_direct.must_use_kv_resident = false;
+        ub_direct.can_be_fully_resident = true;
+        ub_direct.min_tier_order = 1;
+        ub_direct.can_have_pinned_host_table = true;
+        ub_direct.can_allow_direct_dispatch = true;
+        ub_direct.min_working_set_order = 2;
+        ub_direct.max_active_slots = 2;
+        ub_direct.min_upgrade_order = 2;
+        ub_direct.max_checkpoint_slots = 1;
+        SEPPIA_TEST_CHECK(mem::can_outrank(ub_direct, dual_off));
+
+        mem::ChoiceUpperBound ub_no_direct = ub_direct;
+        ub_no_direct.can_allow_direct_dispatch = false;
+        ub_no_direct.min_working_set_order = 0;
+        ub_no_direct.max_active_slots = 8;
+        ub_no_direct.min_upgrade_order = 0;
+        ub_no_direct.max_checkpoint_slots = 4;
+        SEPPIA_TEST_CHECK(!mem::can_outrank(ub_no_direct, dual_on));
+    }
+
+    auto make_qwen4_24g_fp = []() {
+        mem::ModelFootprint fp = make_sparse_moe_footprint(
+            40, 10, 256, 8, 1664 * k_kib, 4, 512, 8 * k_kib, 8 * k_kib, 1 * k_kib, 512,
+            1500 * k_mib);
+        fp.embed_bytes = 960 * k_mib;
+        fp.lm_head_bytes = 512 * k_mib;
+        fp.vision_bytes = 440 * k_mib;
+        fp.vision_dynamic_peak_bytes = 440 * k_mib;
+        fp.aux_mmap_bytes = 10988 * k_mib;
+        fp.supports_embed_host = true;
+        fp.supports_ple_ram = true;
+        fp.supports_tier_parking = true;
+        fp.supports_cpu_miss_compute = true;
+        fp.has_slot_checkpoints = true;
+        fp.decode_scratch_bytes = 320 * k_mib;
+        fp.prefill = mem::WorkingSet{256 * k_mib, 450 * k_mib};
+        fp.aliases_prefill_decode_scratch = true;
+        fp.bytes_per_slot_state = 8 * k_mib;
+        fp.bytes_per_checkpoint = 8 * k_mib;
+        fp.bytes_per_verify_row = 1 * k_mib;
+        fp.default_kv_format = kv::Format::fp8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] =
+            mem::KvFormatFootprint::layered(16, 10, 8 * k_kib, 8 * k_kib, 1 * k_kib, 512);
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal2)] =
+            mem::KvFormatFootprint::layered(16, 10, 4 * k_kib, 2 * k_kib, 1 * k_kib, 512);
+        fp.warm_graphs = models::qwen4::warm_graph_profile({
+            .has_drafter = true,
+            .record_taps = true,
+            .use_trees = true,
+            .has_sparse_attn = true,
+        });
+        fp.drafter.max_neural_slots = 4;
+        fp.drafter.neural_slot_bytes = 16 * k_mib;
+        fp.drafter.storage = mem::WorkingSet{420 * k_mib, 540 * k_mib};
+        fp.drafter.choices = {
+            spec::Placement{
+                .format = weights::QuantFormat::int8,
+                .compact_tier = 1,
+                .device_bytes = 540 * k_mib,
+                .load_peak_bytes = 540 * k_mib,
+                .pinned_host_bytes = 128 * k_mib,
+                .neural_slot_bytes = 16 * k_mib,
+                .max_neural_slots = 4,
+            },
+        };
+        return fp;
+    };
+
+    const mem::ModelFootprint fp = make_qwen4_24g_fp();
+    mem::HostSnapshot host = make_host(128, 96, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    mem::DeviceSnapshot dev24 = make_dev(0, 24, 24, false, false, true);
+    dev24.cuda_free_bytes = 24 * k_gib - 200 * k_mib;
+    dev24.vmm_granularity_bytes = 2 * k_mib;
+    dev24.facts.can_map_host_memory = true;
+    const std::array<mem::DeviceSnapshot, 1> devs24{dev24};
+
+    const mem::PoolLimits auto_lim = mem::make_pool_limits(mem::PoolLimitsInput{
+        .max_slots = 8,
+        .recommended_max_slots = 8,
+        .checkpoint_slots = 2,
+        .max_spec_verify_rows = 128,
+        .requested_max_batch_slots = 0,
+        .cache_isolation_enabled = true,
+        .use_multi_slot_spec = true,
+        .max_neural_slots = 4,
+        .max_suffix_slots = 8,
+        .auto_expand_slots = true,
+        .use_drafter_placement_neural_cap = true,
+    });
+
+    {
+        mem::DeviceSnapshot dev_m6 = make_dev(0, 24, 24, false, false, true);
+        dev_m6.vmm_granularity_bytes = 2 * k_mib;
+        dev_m6.facts.can_map_host_memory = true;
+        const std::array<mem::DeviceSnapshot, 1> devs_m6{dev_m6};
+
+        mem::PlanRequest m6_req{};
+        m6_req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+        m6_req.kv_format = kv::Format::seal2;
+        m6_req.is_kv_format_explicit = true;
+        m6_req.kv_grow = true;
+        m6_req.has_drafter = true;
+        m6_req.use_cuda_graphs = true;
+        m6_req.max_decode_m = 8;
+        m6_req.preferred_prefill_tokens = 4096;
+        m6_req.vision_preference = gpu::VisionPreference::auto_pick;
+        m6_req.kv_host_mode = tier::HostMode::auto_size;
+        m6_req.kv_resident_mode = gpu::KvResidentMode::auto_pick;
+        m6_req.pool_limits = auto_lim;
+
+        mem::PlanRequest probe_gpu_embed = m6_req;
+        probe_gpu_embed.is_embed_host = false;
+        probe_gpu_embed.vision_preference = gpu::VisionPreference::resident;
+        probe_gpu_embed.is_max_batch_explicit = true;
+        probe_gpu_embed.max_batch_slots = 2;
+        probe_gpu_embed.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+            .max_slots = 2,
+            .recommended_max_slots = 2,
+            .checkpoint_slots = 1,
+            .max_spec_verify_rows = 48,
+            .requested_max_batch_slots = 2,
+            .requested_checkpoint_slots = 1,
+            .cache_isolation_enabled = true,
+            .use_multi_slot_spec = true,
+            .max_neural_slots = 2,
+            .max_suffix_slots = 2,
+            .auto_expand_slots = false,
+            .use_drafter_placement_neural_cap = true,
+        });
+        const mem::MemoryPlan roomy_gpu_embed = mem::plan(devs_m6, host, fp, probe_gpu_embed);
+        SEPPIA_TEST_CHECK(roomy_gpu_embed.is_feasible);
+        SEPPIA_TEST_CHECK(roomy_gpu_embed.allow_dual_dispatch);
+        const std::size_t dual_gpu_embed_bytes =
+            roomy_gpu_embed.cards[0].static_weights_bytes +
+            roomy_gpu_embed.cards[0].expert_vram_bytes +
+            roomy_gpu_embed.cards[0].kv_initial_mapped_bytes +
+            roomy_gpu_embed.cards[0].scratch_and_graph_bytes;
+
+        const std::size_t squeeze_budget = dual_gpu_embed_bytes - 128 * k_mib;
+        mem::PlanRequest m6_squeezed = m6_req;
+        m6_squeezed.vram_budget_bytes = squeeze_budget;
+        const mem::MemoryPlan m6_plan = mem::plan(devs_m6, host, fp, m6_squeezed);
+        SEPPIA_TEST_CHECK(m6_plan.is_feasible);
+        SEPPIA_TEST_EQ(m6_plan.pool.kv.ctx_tokens, 1048576);
+        SEPPIA_TEST_CHECK(!m6_plan.has_spilled_experts);
+        SEPPIA_TEST_CHECK(m6_plan.allow_dual_dispatch);
+        SEPPIA_TEST_CHECK(m6_plan.selected.preference.allows_direct_dispatch);
+        SEPPIA_TEST_CHECK(m6_plan.is_embed_host);
+        SEPPIA_TEST_CHECK(m6_plan.pool.max_slots >= 2);
+
+        mem::PlanRequest m6_gpu_embed = m6_squeezed;
+        m6_gpu_embed.is_embed_host = false;
+        m6_gpu_embed.vision_preference = gpu::VisionPreference::resident;
+        const mem::MemoryPlan forced_gpu_embed = mem::plan(devs_m6, host, fp, m6_gpu_embed);
+        SEPPIA_TEST_CHECK(forced_gpu_embed.is_feasible);
+        SEPPIA_TEST_CHECK(!forced_gpu_embed.allow_dual_dispatch);
+        SEPPIA_TEST_CHECK(!forced_gpu_embed.selected.preference.allows_direct_dispatch);
+        SEPPIA_TEST_CHECK(forced_gpu_embed.pool.max_slots <= 2);
+    }
+
+    {
+        int prev_slots = 0;
+        for (const std::size_t budget_mib :
+             {std::size_t{22 * 1024}, std::size_t{22 * 1024 + 512}, std::size_t{23 * 1024},
+              std::size_t{23 * 1024 + 512}, std::size_t{24 * 1024}}) {
+            mem::PlanRequest m5_req{};
+            m5_req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+            m5_req.kv_format = kv::Format::fp8;
+            m5_req.is_kv_format_explicit = false;
+            m5_req.kv_grow = true;
+            m5_req.has_drafter = true;
+            m5_req.use_cuda_graphs = true;
+            m5_req.max_decode_m = 8;
+            m5_req.preferred_prefill_tokens = 4096;
+            m5_req.vision_preference = gpu::VisionPreference::auto_pick;
+            m5_req.kv_host_mode = tier::HostMode::auto_size;
+            m5_req.kv_resident_mode = gpu::KvResidentMode::auto_pick;
+            m5_req.vram_budget_bytes = budget_mib * k_mib;
+            m5_req.pool_limits = auto_lim;
+
+            const mem::MemoryPlan p = mem::plan(devs24, host, fp, m5_req);
+            SEPPIA_TEST_CHECK(p.is_feasible);
+            SEPPIA_TEST_EQ(p.pool.kv.ctx_tokens, 1048576);
+            SEPPIA_TEST_CHECK(!p.uses_kv_resident());
+            SEPPIA_TEST_CHECK(p.pool.max_slots >= prev_slots);
+            prev_slots = p.pool.max_slots;
+            if (budget_mib >= 23 * 1024 + 512) {
+                SEPPIA_TEST_CHECK(!p.has_spilled_experts);
+                SEPPIA_TEST_CHECK(p.allow_dual_dispatch);
+                SEPPIA_TEST_CHECK(p.selected.preference.allows_direct_dispatch);
+            }
+        }
+    }
+
+    {
+        mem::PlanRequest m7_req{};
+        m7_req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+        m7_req.kv_format = kv::Format::fp8;
+        m7_req.is_kv_format_explicit = true;
+        m7_req.kv_grow = true;
+        m7_req.has_drafter = true;
+        m7_req.use_cuda_graphs = true;
+        m7_req.max_decode_m = 8;
+        m7_req.preferred_prefill_tokens = 4096;
+        m7_req.is_max_batch_explicit = true;
+        m7_req.max_batch_slots = 4;
+        m7_req.vision_preference = gpu::VisionPreference::auto_pick;
+        m7_req.kv_host_mode = tier::HostMode::auto_size;
+        m7_req.kv_resident_mode = gpu::KvResidentMode::auto_pick;
+        m7_req.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+            .max_slots = 4,
+            .recommended_max_slots = 4,
+            .checkpoint_slots = 4,
+            .max_spec_verify_rows = 128,
+            .requested_max_batch_slots = 4,
+            .requested_checkpoint_slots = 1,
+            .cache_isolation_enabled = true,
+            .use_multi_slot_spec = true,
+            .max_neural_slots = 4,
+            .max_suffix_slots = 4,
+            .auto_expand_slots = false,
+            .use_drafter_placement_neural_cap = true,
+        });
+
+        for (const std::size_t budget_gib : {std::size_t{23}, std::size_t{24}}) {
+            mem::PlanRequest r = m7_req;
+            r.vram_budget_bytes = budget_gib * k_gib;
+            const mem::MemoryPlan p = mem::plan(devs24, host, fp, r);
+            SEPPIA_TEST_CHECK(p.is_feasible);
+            SEPPIA_TEST_CHECK(!p.uses_kv_resident());
+            SEPPIA_TEST_EQ(p.pool.kv.ctx_tokens, 1048576);
+            SEPPIA_TEST_EQ(p.pool.max_slots, 4);
+            SEPPIA_TEST_EQ(p.pool.max_spec_verify_rows, 128);
+        }
+    }
+}
 
 int main() {
     return seppia::test::run("gpu_memory_plan", [] {
@@ -6194,7 +8018,7 @@ int main() {
         test_kv_pool_tokens_and_floor_override();
         test_auto_expand_pairs_neural_slots_with_max_slots();
         test_vram_budget_ladder_monotonic_moe_and_batch_slots();
-        test_expected_warm_graph_count_scales_with_slot_buckets();
+        test_warm_graph_measure_equals_execute_ssot();
         test_format_plan_json_emits_wddm_parking_and_pin_limit();
         test_issue638_direct_elastic_gpu_and_zero_park_bounce_when_host_off();
         test_m3_deepseek_nvme_tier_static_prefix_retry_and_fit();
@@ -6208,5 +8032,12 @@ int main() {
         test_issue_690_sealkv_checkpoint_tail_pages();
         test_issue_695_wddm_1m_int8_qwen4_dflash2_and_solo_spec();
         test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds();
+        test_systemic_class_law3_four_tier_utilization_floors();
+        test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity();
+        test_dynamic_vision_pin_dual_dispatch_and_tight_12g_ple_regimes();
+        test_candidate_warm_graph_pricing_dual_dispatch_and_qwen35_mtp();
+        test_m7_kv_resident_ranking_dual_dispatch_squeeze_and_fill_headroom();
+        test_m5_verify_rows_never_one_and_auto_expand_order();
+        test_direct_dispatch_ranking_and_no_squeeze_auto_expand();
     });
 }

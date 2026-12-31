@@ -1,4 +1,4 @@
-#include "mem/solver.h"
+#include "mem/fit.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -181,29 +181,33 @@ void test_pressure() {
 }
 
 void test_rank() {
-    std::array<Choice, 16> choices{};
+    std::array<Choice, 19> choices{};
     choices.fill(prepare(2, 2, 10, 10));
     for (auto& choice : choices) {
         choice.preference = {4096, 1, 1, 1, 1};
+        choice.preference.protected_work = {4096, 4, 1, 128, 4, 4, 512};
         choice.preference.vision_order = 1;
         choice.base = choice.capacity = {true, 20, 2, 2, 1};
         choice.id.extension = 1;
     }
     choices[0].preference.ctx_tokens = 4095;
     choices[1].preference.profile_order = 2;
-    choices[2].capacity.is_fully_resident = false;
-    choices[3].preference.tier_order = 2;
-    choices[4].preference.uses_kv_resident = true;
-    choices[5].preference.working_set_order = 2;
-    choices[6].capacity.resident_experts = 19;
-    choices[7].capacity.min_cached_slots = 1;
-    choices[8].preference.vision_order = 2;
-    choices[9].capacity.active_slots = 1;
-    choices[10].preference.upgrade_order = 2;
-    choices[11].capacity.checkpoint_slots = 0;
-    choices[12].id.path.policy_index = 3;
-    choices[13].id.preparation.ctx_tokens = 3;
-    choices[14].id.extension = 2;
+    choices[2].preference.protected_work[2] = 0;
+    choices[3].preference.uses_kv_resident = true;
+    choices[4].preference.protected_work[3] = 64;
+    choices[5].capacity.is_fully_resident = false;
+    choices[6].preference.tier_order = 2;
+    choices[7].preference.allows_direct_dispatch = false;
+    choices[8].preference.working_set_order = 2;
+    choices[9].capacity.resident_experts = 19;
+    choices[10].capacity.min_cached_slots = 1;
+    choices[11].preference.vision_order = 2;
+    choices[12].capacity.active_slots = 1;
+    choices[13].preference.upgrade_order = 2;
+    choices[14].capacity.checkpoint_slots = 0;
+    choices[15].id.path.policy_index = 3;
+    choices[16].id.preparation.ctx_tokens = 3;
+    choices[17].id.extension = 2;
     for (auto& choice : choices) choice.base = choice.capacity;
     for (std::size_t i = 0; i < choices.size(); ++i) {
         for (std::size_t j = 0; j < choices.size(); ++j) {
