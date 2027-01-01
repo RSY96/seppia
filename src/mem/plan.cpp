@@ -47,6 +47,18 @@ std::size_t sum_bytes(std::initializer_list<std::size_t> terms) {
     return total_bytes;
 }
 
+std::size_t charge_extra_neural_slots(int neural_slots, std::size_t neural_ring_bytes,
+                                      const spec::Placement* draft,
+                                      const DrafterLayout& drafter) {
+    const int extra_neural = std::max(0, neural_slots - 1);
+    const std::size_t raw_neural_extra = mul(extra_neural, neural_ring_bytes);
+    if (draft || drafter.neural_extra_budget_bytes == 0) return raw_neural_extra;
+    const std::size_t capped_extra =
+        std::max(drafter.neural_extra_budget_bytes,
+                 mul(extra_neural, drafter.neural_slot_min_bytes));
+    return std::min(raw_neural_extra, capped_extra);
+}
+
 std::size_t find_reclaim_bytes(const PlanRequest& request, int device_id) noexcept {
     for (const auto& [dev_id, bytes] : request.reclaim_bytes) {
         if (dev_id == device_id) return bytes;
@@ -962,9 +974,11 @@ struct Planner {
                     : add(prefill_working_bytes, footprint.decode_scratch_bytes);
             const int solo_verify_rows =
                 request.has_drafter ? std::max(1, request.max_decode_m) : 1;
-            const int verify_rows =
+            const int raw_verify_rows =
                 std::max({pool_candidate.max_spec_verify_rows, pool_candidate.max_slots,
                           solo_verify_rows, footprint.min_verify_rows});
+            const int bucketed_verify_rows =
+                snap_step_row_bucket(raw_verify_rows, footprint.warm_graphs);
             const bool keep_dual_graphs =
                 pool_candidate.kv.reserved_pages > pool_candidate.kv.initial_mapped_pages;
             const bool dual_dispatch_graphs = allow_dual_dispatch && keep_dual_graphs;
@@ -980,16 +994,17 @@ struct Planner {
                  request.vram_budget_bytes.has_value())
                     ? k_dual_cap_safety_bytes
                     : std::size_t{0};
-            const int step_rows =
-                kv_resident_max_step_rows(verify_rows, request.max_decode_m, pool_candidate.max_slots);
+            const int step_rows = kv_resident_max_step_rows(
+                raw_verify_rows, request.max_decode_m, pool_candidate.max_slots);
             const KvBytes kv_bytes = charge_kv(pool_candidate.kv, step_rows, active_chunk);
+            const std::size_t neural_extra_bytes = charge_extra_neural_slots(
+                pool_candidate.neural_slots, neural_ring_bytes, draft, footprint.drafter);
             const std::size_t working_bytes = sum_bytes(
                 {base_scratch_bytes, fixed_prepare_bytes, graph_prepare_bytes,
                  dual_cap_safety_bytes, inventory.stage_bytes,
                  mul(pool_candidate.max_slots, fmt_slot_state_bytes),
                  mul(pool_candidate.checkpoint_slots, fmt_checkpoint_bytes),
-                 mul(verify_rows, fmt_verify_row_bytes),
-                 mul(std::max(0, pool_candidate.neural_slots - 1), neural_ring_bytes)});
+                 mul(bucketed_verify_rows, fmt_verify_row_bytes), neural_extra_bytes});
             charge_resource(prepare_costs, Phase::prepare, primary_resource, working_bytes);
             charge_resource(prepare_costs, Phase::prepare, primary_resource,
                             kv_bytes.initial_vram_bytes);
@@ -1648,6 +1663,17 @@ struct Planner {
             }
         }
         if (drafter_choices.empty()) drafter_choices.push_back(nullptr);
+        std::array<std::vector<const spec::Placement*>, 2> drafter_choices_by_embed{};
+        for (const spec::Placement* draft : drafter_choices) {
+            if (draft == nullptr) {
+                drafter_choices_by_embed[0].push_back(nullptr);
+                drafter_choices_by_embed[1].push_back(nullptr);
+            } else {
+                drafter_choices_by_embed[draft->embed_on_host ? 1u : 0u].push_back(draft);
+            }
+        }
+        if (drafter_choices_by_embed[0].empty()) drafter_choices_by_embed[0] = drafter_choices;
+        if (drafter_choices_by_embed[1].empty()) drafter_choices_by_embed[1] = drafter_choices;
 
         if (request.moe_host_bytes && *request.moe_host_bytes > budget.host_pin_free_bytes) {
             best.reject_reason = "requested --moe-host-budget (" +
@@ -1685,7 +1711,7 @@ struct Planner {
             const auto eval_policy = [&](bool repack, bool embed_host, PleIoPreference ple_mode,
                                          const spec::Placement* draft, VisionMode vision_mode,
                                          std::size_t profile_order, std::size_t working_set_order,
-                                         std::size_t vision_order, std::size_t& upgrade_idx) {
+                                         std::size_t vision_order, std::size_t upgrade_order) {
                 const PolicyVariant policy{draft,
                                            vision_mode,
                                            ple_mode,
@@ -1696,7 +1722,7 @@ struct Planner {
                                            working_set_order,
                                            vision_order,
                                            tier_order,
-                                           upgrade_idx++,
+                                           upgrade_order,
                                            next_policy_index++};
                 const std::size_t reserved_pin_bytes = non_expert_pin_bytes(policy);
                 const std::size_t base_expert_pin_bytes =
@@ -1716,44 +1742,49 @@ struct Planner {
                                    use_peers, promoted_layers);
                 }
             };
+            const std::size_t ple_n = ple_modes.size();
+            const std::size_t embed_n = placement_embed_modes.size();
+            const std::size_t repack_n = repack_modes.size();
             for (const VisionMode vision_mode : vision_modes) {
                 const std::size_t vision_profile_order =
                     (vision_mode == VisionMode::off && has_enabled_vision) ? 1u : 0u;
                 const std::size_t vision_ws_order =
                     (vision_mode == VisionMode::dynamic && has_resident_vision) ? 1u : 0u;
-                std::vector<std::size_t> format_ws_counts(drafter_profile_stride, 0);
-                for (const spec::Placement* draft : drafter_choices) {
-                    std::size_t drafter_fmt_rank = 0;
-                    std::size_t host_cb_order = 0;
-                    if (draft != nullptr) {
-                        const auto it = std::ranges::find(drafter_formats, draft->format);
-                        drafter_fmt_rank = static_cast<std::size_t>(it - drafter_formats.begin());
-                        host_cb_order = draft->host_codebooks ? 1u : 0u;
-                    }
-                    const std::size_t drafter_profile_rank =
-                        add(mul(host_cb_order, drafter_format_stride), drafter_fmt_rank);
-                    const std::size_t drafter_ws_rank = format_ws_counts[drafter_profile_rank]++;
-                    const std::size_t profile_order =
-                        add(mul(vision_profile_order, drafter_profile_stride),
-                            drafter_profile_rank);
-                    const std::size_t working_set_order = drafter_ws_rank;
-                    std::size_t dispatch_idx = 0;
-                    for (const PleIoPreference ple_mode : ple_modes) {
-                        if (base_placement.backing == ExpertBacking::none) {
-                            for (const bool embed_host : placement_embed_modes) {
-                                for (const bool repack : repack_modes) {
-                                    eval_policy(repack, embed_host, ple_mode, draft, vision_mode,
-                                                profile_order, working_set_order, vision_ws_order,
-                                                dispatch_idx);
+                for (std::size_t ple_idx = 0; ple_idx < ple_n; ++ple_idx) {
+                    const PleIoPreference ple_mode = ple_modes[ple_idx];
+                    for (std::size_t embed_idx = 0; embed_idx < embed_n; ++embed_idx) {
+                        const bool embed_host = placement_embed_modes[embed_idx];
+                        const auto& mode_choices =
+                            drafter_choices_by_embed[embed_host ? 1u : 0u];
+                        for (std::size_t repack_idx = 0; repack_idx < repack_n; ++repack_idx) {
+                            const bool repack = repack_modes[repack_idx];
+                            const std::size_t upgrade_order =
+                                (base_placement.backing == ExpertBacking::none)
+                                    ? ((ple_idx * embed_n + embed_idx) * repack_n + repack_idx)
+                                    : ((ple_idx * repack_n + repack_idx) * embed_n + embed_idx);
+                            std::vector<std::size_t> format_ws_counts(drafter_profile_stride, 0);
+                            for (const spec::Placement* draft : mode_choices) {
+                                std::size_t drafter_fmt_rank = 0;
+                                std::size_t host_cb_order = 0;
+                                if (draft != nullptr) {
+                                    const auto it =
+                                        std::ranges::find(drafter_formats, draft->format);
+                                    drafter_fmt_rank =
+                                        static_cast<std::size_t>(it - drafter_formats.begin());
+                                    host_cb_order = draft->host_codebooks ? 1u : 0u;
                                 }
-                            }
-                        } else {
-                            for (const bool repack : repack_modes) {
-                                for (const bool embed_host : placement_embed_modes) {
-                                    eval_policy(repack, embed_host, ple_mode, draft, vision_mode,
-                                                profile_order, working_set_order, vision_ws_order,
-                                                dispatch_idx);
-                                }
+                                const std::size_t drafter_profile_rank =
+                                    add(mul(host_cb_order, drafter_format_stride),
+                                        drafter_fmt_rank);
+                                const std::size_t drafter_ws_rank =
+                                    format_ws_counts[drafter_profile_rank]++;
+                                const std::size_t profile_order =
+                                    add(mul(vision_profile_order, drafter_profile_stride),
+                                        drafter_profile_rank);
+                                const std::size_t working_set_order = drafter_ws_rank;
+                                eval_policy(repack, embed_host, ple_mode, draft, vision_mode,
+                                            profile_order, working_set_order, vision_ws_order,
+                                            upgrade_order);
                             }
                         }
                     }
@@ -1782,14 +1813,16 @@ struct Planner {
             if (spill.mode == SpillMode::hybrid && request.spill_mode == SpillMode::auto_pick) {
                 spill_modes.push_back(SpillMode::gpu);
             }
+            const auto& pin_reserve_drafters =
+                drafter_choices_by_embed[(!embed_modes.empty() && embed_modes.front()) ? 1u : 0u];
             const std::size_t pin_headroom_reserve = sum_bytes({
                 align_pin_bytes(footprint.aux_mmap_bytes),
                 align_pin_bytes(footprint.aux_pinned_ram_bytes),
                 (!embed_modes.empty() && embed_modes.front())
                     ? footprint.embed_host_bytes(host.page_bytes)
                     : std::size_t{0},
-                (!drafter_choices.empty() && drafter_choices.front() != nullptr)
-                    ? align_pin_bytes(drafter_choices.front()->pinned_host_bytes)
+                (!pin_reserve_drafters.empty() && pin_reserve_drafters.front() != nullptr)
+                    ? align_pin_bytes(pin_reserve_drafters.front()->pinned_host_bytes)
                     : std::size_t{0},
             });
             for (const SpillMode mode : spill_modes) {
@@ -2064,6 +2097,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
             json["drafter_placement"] = {{"format", weights::name_of(draft.format)},
                                          {"codebook_format", weights::name_of(draft.codebook_format)},
                                          {"host_codebooks", draft.host_codebooks},
+                                         {"embed_on_host", draft.embed_on_host},
                                          {"compact_tier", draft.compact_tier},
                                          {"full_ring_cap", draft.full_ring_cap},
                                          {"device_bytes", draft.device_bytes},
