@@ -118,6 +118,27 @@ class PendingCommits {
         solo_commit_ = {};
     }
 
+    void discard_slot(int32_t phys_slot) noexcept {
+        if (solo_active_) {
+            if (phys_slot == 0) reset();
+            return;
+        }
+        if (!batch_active_) return;
+        int remaining = 0;
+        for (int i = 0; i < batch_bucket_slots_; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            if (batch_slots_[idx].slot_id == phys_slot) {
+                batch_slots_[idx] = kernels::SlotInput{};
+                batch_accepted_[idx] = 0;
+                batch_commits_[idx] = kernels::SlotTreeCommit{};
+            } else if (batch_slots_[idx].slot_id >= 0 && batch_accepted_[idx] > 0) {
+                ++remaining;
+            }
+        }
+        batch_active_count_ = remaining;
+        if (remaining == 0) reset();
+    }
+
     bool has_pending() const noexcept { return solo_active_ || batch_active_; }
     bool solo_active() const noexcept { return solo_active_; }
     bool batch_active() const noexcept { return batch_active_; }
