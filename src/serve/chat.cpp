@@ -1753,7 +1753,34 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
             session->echo_prefix, session->suffix);
     }
 
+    auto abandon_sync_session = [&] {
+        std::shared_ptr<JobKeepalive> released;
+        {
+            std::lock_guard lock(session->session_mu);
+            session->finished = true;
+            session->recorded = true;
+            released = session->clear_resources_locked();
+        }
+        released.reset();
+    };
+
     if (mode == JobSession::DeliveryMode::sync) {
+        try {
+            handle.set_disconnect(OnDisconnect{.stream = session});
+        } catch (...) {
+            job->release_completion_sentinel();
+            abandon_sync_session();
+            if (!handle.is_closed()) {
+                metrics_.record_rejection(RejectReason::internal_error);
+                send_protocol_error(handle, protocol, 500, "internal error", error_headers);
+            }
+            return;
+        }
+        if (handle.is_closed()) {
+            job->release_completion_sentinel();
+            abandon_sync_session();
+            return;
+        }
         auto wake_sync = [](const std::shared_ptr<void>& ctx) noexcept {
             JobSession::schedule_sync_drain(std::static_pointer_cast<JobSession>(ctx));
         };
@@ -1764,11 +1791,13 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
     if (!scheduler || !scheduler->submit(session->job)) {
         session->job->clear_wake();
         job->release_completion_sentinel();
+        if (mode == JobSession::DeliveryMode::sync) abandon_sync_session();
         metrics_.record_rejection(RejectReason::server_busy);
         if (mode == JobSession::DeliveryMode::sync) {
-            session->base_headers.emplace_back("Retry-After", "1");
+            auto busy_headers = error_headers;
+            busy_headers.emplace_back("Retry-After", "1");
             send_protocol_error(handle, protocol, 503, "server busy: request queue is full",
-                                std::move(session->base_headers));
+                                std::move(busy_headers));
         } else {
             base_headers.emplace_back("Retry-After", "1");
             send_protocol_error(handle, protocol, 503, "server busy: request queue is full",
@@ -1796,8 +1825,10 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
             session->job->set_wake(wake_sse, session);
             if (handle.is_closed()) session->on_disconnect();
         } else {
-            handle.set_disconnect(OnDisconnect{.stream = session});
-            if (handle.is_closed()) session->on_disconnect();
+            if (handle.is_closed()) {
+                session->on_disconnect();
+                scheduler->withdraw(session->job, CancelReason::client_disconnect);
+            }
         }
     } catch (...) {
         scheduler->withdraw(session->job, CancelReason::client_disconnect);

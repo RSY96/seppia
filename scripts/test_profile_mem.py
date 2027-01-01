@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -246,7 +247,12 @@ def build_host_cases(d: Path) -> list[Case]:
              f"import os, tempfile, time\nfs=[]\nfor i in range(150):\n f=tempfile.NamedTemporaryFile(dir={str(d)!r},prefix='d30_',delete=False)\n if i<16: f.write(b'H'*(1<<20)); f.flush(); os.fsync(f.fileno())\n fs.append(f)\ntime.sleep(0.12)\nfor f in fs: n=f.name; f.close(); os.unlink(n)",
              ("max-fds", "max-write-mb"), check=lambda x: f"fds={x['runs'][0]['peak_fds']} write={x['runs'][0]['write_mb']} MB"),
         Case("E31", "E.Cgroup", "Parent allocation exceeding --ram-cap OOM kill", ["--ram-cap", "64M", "--forbid-oom"],
-             "import time; time.sleep(0.04); b=bytearray(128<<20)\nfor i in range(0,len(b),4096): b[i]=1",
+             "import pathlib, time\n"
+             "dl=time.monotonic()+0.5\n"
+             "while time.monotonic()<dl and 'profmem-' not in pathlib.Path('/proc/self/cgroup').read_text(): time.sleep(0.002)\n"
+             "time.sleep(0.12)\n"
+             "b=bytearray(128<<20)\n"
+             "for i in range(0,len(b),4096): b[i]=1",
              ("forbid-oom",), check=lambda x: chk_oom(x, True)),
         Case("E32", "E.Cgroup", "Child process exceeding --ram-cap OOM kill", ["--ram-cap", "64M", "--forbid-oom"],
              f"import subprocess, sys, time; time.sleep(0.04); subprocess.run([sys.executable,'-c',{e32_ch!r}]); sys.exit(0)",
@@ -384,6 +390,52 @@ def build_controls(d: Path, use_gpu: bool, gpu_idx: int) -> list[Case]:
         assert any("max-vram-mb" in f and "unavailable" in f for f in fails), fails
         return "max-vram-leak-mb + max-vram-mb unavailable fail-closed OK"
 
+    def n07_cgroup_oom_and_fast_poll() -> str:
+        pm._optional_systemd_props.cache_clear()
+        try:
+            def fake_run(cmd: list[str], **_kw: Any) -> Any:
+                rc = 0 if ("MemoryOOMGroup=no" in cmd or "ManagedOOMPreference=omit" in cmd) else 1
+                return mock.Mock(returncode=rc)
+
+            with mock.patch.object(pm.subprocess, "run", side_effect=fake_run):
+                wrapped, _hint = pm.wrap_ram_cap(["true"], "64M", "user", "profmem-test.scope", Path("/tmp/snap"))
+            assert "MemoryOOMGroup=no" in wrapped, wrapped
+            assert "ManagedOOMPreference=omit" in wrapped, wrapped
+            assert "memory.oom.group" in pm.CG_SNAP_SH
+        finally:
+            pm._optional_systemd_props.cache_clear()
+
+        sleeps: list[float] = []
+        now_vals = iter([100.05, 100.12, 100.30, 100.35])
+        discover_calls = 0
+
+        def fake_discover(_pid: int, _unit: str, hint: Path) -> Path | None:
+            nonlocal discover_calls
+            discover_calls += 1
+            return hint if discover_calls >= 3 else None
+
+        wait_calls = 0
+
+        def fake_wait4(pid: int, _flags: int) -> tuple[int, int, Any]:
+            nonlocal wait_calls
+            wait_calls += 1
+            return (pid, 0, None) if wait_calls >= 4 else (0, 0, None)
+
+        args = pm.build_parser().parse_args(["--poll-ms", "20", "--", "true"])
+        gpu = mock.Mock(available=False, _nvml=None)
+        with (
+            mock.patch.object(pm, "discover_cgroup_dir", side_effect=fake_discover),
+            mock.patch.object(pm, "discover_tree", return_value=(set(), {})),
+            mock.patch.object(pm, "sample_tree"),
+            mock.patch.object(pm, "merge_cgroup"),
+            mock.patch.object(pm.os, "wait4", side_effect=fake_wait4),
+            mock.patch.object(pm.time, "monotonic", side_effect=lambda: next(now_vals)),
+            mock.patch.object(pm.time, "sleep", side_effect=sleeps.append),
+        ):
+            pm._poll_until_exit(12345, "profmem-u.scope", Path("/sys/fs/cgroup/profmem-u.scope"), args, gpu, None, 100.0)
+        assert sleeps == [0.002, 0.002, 0.02], sleeps
+        return "oom_props + 2ms fast poll up to 250ms OK"
+
     out = [
         Case("N01", "Control", "Clean CPU workload (0 false positives)",
              ["--max-wall-s", "5", "--max-rss-mb", "128", "--max-pss-mb", "128", "--max-major-faults", "0", "--max-minor-faults", "20000",
@@ -398,6 +450,7 @@ def build_controls(d: Path, use_gpu: bool, gpu_idx: int) -> list[Case]:
              check=lambda x: f"rss={x['runs'][0]['peak_rss_mb']} MB cg_peak={x['runs'][0]['cgroup_peak_mb']} MB"),
         Case("N05", "Control", "CLI flag parser (--ram-cap/--vram-balloon/--warm-max-write-mb)", custom=n05_cli_flags),
         Case("N06", "Control", "Fail-closed when --max-vram* set without NVML", custom=n06_vram_gate_missing_nvml),
+        Case("N07", "Control", "Cgroup OOM systemd properties & 250ms fast poll", custom=n07_cgroup_oom_and_fast_poll),
     ]
     if use_gpu:
         out.append(Case(
