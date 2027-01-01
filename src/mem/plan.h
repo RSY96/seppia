@@ -116,6 +116,7 @@ struct KvFormatFootprint {
     std::size_t bytes_per_checkpoint = 0;
     std::size_t bytes_per_verify_row = 0;
     std::size_t vmm_grow_chunk_bytes = 0;
+    std::size_t prefill_scratch_bytes_per_page = 0;
 
     constexpr KvFormatFootprint() = default;
     constexpr KvFormatFootprint(int tokens, std::size_t stride, std::size_t fixed = 0) noexcept
@@ -543,6 +544,8 @@ struct PoolLimitsInput {
     int hybrid_max_decode_rows = 0;
     bool auto_expand_slots = false;
     bool use_drafter_placement_neural_cap = false;
+    int max_decode_m = 0;
+    int min_verify_rows = 0;
 };
 #ifndef __CUDACC__
 static_assert(std::is_trivially_copyable_v<PoolLimitsInput>);
@@ -567,6 +570,8 @@ constexpr PoolLimits make_pool_limits(const PoolLimitsInput& in) noexcept {
         .use_multi_slot_spec = in.use_multi_slot_spec,
         .use_drafter_placement_neural_cap = in.use_drafter_placement_neural_cap,
         .checkpoint_slots_explicit = in.requested_checkpoint_slots.has_value(),
+        .max_decode_m = in.max_decode_m,
+        .min_verify_rows = in.min_verify_rows,
     };
 }
 

@@ -560,16 +560,6 @@ constexpr PageCost expected_kv(ArchFamily family, kv::Format format) {
             const std::size_t group = is_inkling ? 128u : 32u;
             return {16, positions * (2u * width + 4u * (width / group)) + pool};
         }
-        case k8v4:
-        case int4:
-        case fp4:
-        case tq4:
-        case tq3: {
-            if (!is_inkling) return {};
-            const std::size_t bits = format == k8v4 ? 12u : format == tq3 ? 6u : 8u;
-            const std::size_t scales = format == fp4 ? 256u : 32u;
-            return {16, heads * (2u * bits * width + scales)};
-        }
         case seal4:
         case seal42:
         case seal3:
@@ -672,11 +662,14 @@ void check_resident(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& de
     SEPPIA_TEST_EQ(alloc.kv_reserved_bytes,
                    static_cast<std::size_t>(pages) * kv_cost.bytes + kv_cost.fixed);
     SEPPIA_TEST_EQ(alloc.kv_initial_mapped_bytes, alloc.kv_reserved_bytes);
-    const std::size_t prefill_bytes =
+    const std::size_t base_prefill_bytes =
         (fp.min_prefill_chunk_tokens > 0 &&
          plan.pool.prefill_chunk_tokens <= fp.min_prefill_chunk_tokens)
             ? fp.prefill.minimum_bytes
             : fp.prefill.preferred_bytes;
+    const std::size_t prefill_bytes =
+        base_prefill_bytes +
+        static_cast<std::size_t>(pages) * plan.kv_layout.prefill_scratch_bytes_per_page;
     const std::size_t scratch_bytes =
         fp.aliases_prefill_decode_scratch
             ? std::max(fp.decode_scratch_bytes, prefill_bytes)
@@ -739,8 +732,11 @@ void check_budgets(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& dev
             SEPPIA_TEST_EQ(planned.pool.kv.ctx_tokens, bytes < exact ? 2048 : 2049);
             SEPPIA_TEST_EQ(planned.cards.front().kv_reserved_bytes,
                            alloc.kv_reserved_bytes - (bytes < exact ? kv_cost.bytes : 0u));
+            const std::size_t scratch_delta =
+                alloc.scratch_and_graph_bytes - planned.cards.front().scratch_and_graph_bytes;
+            const std::size_t step_bytes = kv_cost.bytes + scratch_delta;
             SEPPIA_TEST_EQ(planned.cards.front().estimated_free_vram_bytes,
-                           bytes < exact ? kv_cost.bytes - 1u : bytes - exact);
+                           bytes < exact ? step_bytes - 1u : bytes - exact);
             ++counts.auto_fit;
         }
         if (!plan.is_embed_host) continue;
@@ -849,13 +845,13 @@ void test_encoded_checkpoint_matrix() {
     }
     const std::size_t cross = k_gguf_rows.size() * devices.size();
     SEPPIA_TEST_EQ(counts.probes, 6u * kv::k_format_count * cross);
-    SEPPIA_TEST_EQ(counts.resident, (4u * 7u + 2u + 12u) * cross * k_host_gib.size());
-    SEPPIA_TEST_EQ(counts.unsupported, (4u * 5u + 10u) * cross * k_host_gib.size());
+    SEPPIA_TEST_EQ(counts.resident, (5u * 7u + 2u) * cross * k_host_gib.size());
+    SEPPIA_TEST_EQ(counts.unsupported, 5u * cross * k_host_gib.size());
     SEPPIA_TEST_EQ(counts.no_vram, counts.resident / k_host_gib.size());
     SEPPIA_TEST_EQ(counts.auto_fit, 3u * counts.no_vram);
     const auto host_rows = std::count_if(k_gguf_rows.begin(), k_gguf_rows.end(),
                                          [](auto r) { return qwen_host_embedding(r.storage); });
-    SEPPIA_TEST_EQ(counts.no_pin, 2u * ((2u * 7u + 12u) * k_gguf_rows.size() + 2u * 7u * host_rows));
+    SEPPIA_TEST_EQ(counts.no_pin, 2u * (3u * 7u * k_gguf_rows.size() + 2u * 7u * host_rows));
     std::printf("GGUF probes=%zu resident=%zu unsupported=%zu auto_fit=%zu vram_refused=%zu pin_refused=%zu\n",
                 counts.probes, counts.resident, counts.unsupported, counts.auto_fit, counts.no_vram,
                 counts.no_pin);

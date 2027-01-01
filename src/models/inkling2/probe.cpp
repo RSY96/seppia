@@ -312,31 +312,17 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     const int eff_chunk_tokens =
         resolve_prefill_chunk_tokens(in.profile.prefill_chunk_tokens, window);
     const std::size_t eff_chunk = static_cast<std::size_t>(eff_chunk_tokens);
-    const std::size_t decode_out_bytes =
-        static_cast<std::size_t>(16u) * static_cast<std::size_t>(logits_stride) * sizeof(float) +
-        static_cast<std::size_t>(16u) * k_num_taps * static_cast<std::size_t>(hidden) *
-            sizeof(uint16_t);
-    const kv::Format probe_kv_fmt =
-        ((k_all_kv_formats_mask & kv_format_bit(in.profile.precision.kv)) != 0u)
-            ? in.profile.precision.kv
-            : kv::Format::k8v4;
-    const int gather_ctx =
-        (in.profile.ctx.mode == mem::CtxMode::fixed && in.profile.ctx.tokens > 0)
-            ? in.profile.ctx.tokens
-            : (cfg.max_position_embeddings > 0 ? cfg.max_position_embeddings
-                                               : std::max(16, in.profile.ctx.tokens));
-    const int gather_pages = math::ceil_div(std::max(16, gather_ctx), k_page_tokens);
-    const ModelConfig gather_cfg = arch.to_model_config();
-    const std::size_t paged_gather_bytes =
-        static_cast<std::size_t>(gather_pages) *
-        (kv::k_bytes(probe_kv_fmt, k_page_tokens, gather_cfg) +
-         kv::v_bytes(probe_kv_fmt, k_page_tokens, gather_cfg) +
-         kv::aux_bytes(probe_kv_fmt, k_page_tokens, gather_cfg));
-    const std::size_t prefill_bytes =
-        eff_chunk * static_cast<std::size_t>(hidden) * 96u + decode_out_bytes + paged_gather_bytes;
-    const std::size_t min_prefill_bytes =
+    const std::size_t fixed_scratch =
+        measure_scratch_fixed_bytes(arch, true, k_scratch_counters_reserve_bytes);
+    const std::size_t q8_ws = seppia::kernels::dense::q8_workspace_bytes();
+    const std::size_t persistent_scratch = mem::sat_add(fixed_scratch, q8_ws);
+    const std::size_t prefill_core =
+        eff_chunk * static_cast<std::size_t>(hidden) * 96u + blas_ws_bytes(arch);
+    const std::size_t min_prefill_core =
         std::min<std::size_t>(eff_chunk, 256u) * static_cast<std::size_t>(hidden) * 96u +
-        decode_out_bytes + paged_gather_bytes;
+        blas_ws_bytes(arch);
+    const std::size_t prefill_bytes = mem::sat_add(prefill_core, persistent_scratch);
+    const std::size_t min_prefill_bytes = mem::sat_add(min_prefill_core, persistent_scratch);
     const std::size_t q_dim =
         static_cast<std::size_t>(std::max(1, cfg.q_heads)) *
         static_cast<std::size_t>(std::max(1, cfg.head_dim));
@@ -355,8 +341,7 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
 
     const FamilyFootprintSpec spec{
         .kv_layout = KvLayoutKind::gqa_spec,
-        .supported_kv_mask = k_all_kv_formats_mask,
-        .force_default_kv = kv::Format::k8v4,
+        .supported_kv_mask = k_gqa_kv_mask,
         .prefer_default_kv = true,
         .full_layers = full_visits,
         .page_tokens = k_page_tokens,
@@ -371,14 +356,16 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
 
     fp.prefill = mem::WorkingSet{min_prefill_bytes, prefill_bytes};
     fp.max_prefill_chunk_tokens = eff_chunk_tokens;
-    const std::size_t decode_base_est =
-        arch.is_prod()
-            ? (static_cast<std::size_t>(k_visits) * (std::size_t{26} << 20))
-            : (static_cast<std::size_t>(visits) * static_cast<std::size_t>(hidden) * 256u +
-               decode_out_bytes);
+    fp.aliases_prefill_decode_scratch = true;
     fp.decode_scratch_bytes = std::max<std::size_t>(
         fp.decode_scratch_bytes,
-        mem::sat_add(decode_base_est, seppia::kernels::dense::q8_workspace_bytes()));
+        mem::sat_add(estimate_decode_scratch_bytes(arch, k_decode_widths.back()),
+                     persistent_scratch));
+    for (auto& kv_fp : fp.kv_by_format) {
+        if (kv_fp.page_tokens <= 0) continue;
+        kv_fp.prefill_scratch_bytes_per_page =
+            kv_fp.keys.stride_bytes + kv_fp.values.stride_bytes + kv_fp.auxiliary.stride_bytes;
+    }
     fp.warm_graphs = warm_graph_profile({
         .has_drafter = in.has_drafter,
         .record_taps = in.has_drafter,
@@ -425,7 +412,7 @@ const Family& family() noexcept {
                 .supports_logprobs = false,
                 .default_drafter = spec::Kind::dspark,
                 .default_drafter_requires_mtp = true,
-                .supported_kv_mask = k_all_kv_mask,
+                .supported_kv_mask = k_gqa_kv_mask,
                 .supported_drafter_mask =
                     drafter_mask(spec::Kind::none, spec::Kind::dspark, spec::Kind::dflash2,
                                  spec::Kind::suffix, spec::Kind::hybrid),

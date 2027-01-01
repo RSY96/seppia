@@ -195,6 +195,17 @@ PathWithScale parse_scale_suffix(std::string_view key, std::string_view raw, boo
     return PathWithScale{os::path_from_utf8(part), 1.0f, false};
 }
 
+kv::Format parse_kv_format(std::string_view key, std::string_view raw, std::string_view value) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(value));
+    if (const std::string_view hint = kv::removed_format_hint(lower); !hint.empty()) {
+        parse::fail(key, raw,
+                    "KV format '" + lower + "' was removed; use '" + std::string(hint) +
+                        "' (supported: " + std::string(kv::k_supported_format_list) + ")");
+    }
+    if (const auto parsed = kv::parse(lower); parsed.has_value()) return *parsed;
+    return parse::named(key, raw, kv::k_format_names, lower);
+}
+
 void apply_quant_spec(std::string_view key, std::string_view raw, mem::Overrides& overrides) {
     for (const std::string_view item : parse::split(raw, ',')) {
         const std::string_view part = parse::trim_ascii(item);
@@ -230,10 +241,7 @@ void apply_quant_spec(std::string_view key, std::string_view raw, mem::Overrides
         } else if (comp == "drafter" || comp == "draft") {
             overrides.draft = parse::named(key, raw, k_drafter_quant_names, fmt);
         } else if (comp == "kv") {
-            const auto parsed_kv = kv::parse(fmt);
-            overrides.kv = parsed_kv.has_value()
-                               ? *parsed_kv
-                               : parse::named(key, raw, kv::k_format_names, fmt);
+            overrides.kv = parse_kv_format(key, raw, fmt);
         } else if (comp == "vision") {
             const auto parsed_vision = mem::parse_vision(fmt);
             if (!parsed_vision.has_value()) {
@@ -514,7 +522,9 @@ Options options_from_env(Options base) {
     apply_env_named("SEPPIA_EXL3_DENSE", base.overrides.exl3_dense, weights::k_exl3_dense_names);
     apply_env_named("SEPPIA_DRAFT_QUANT", base.overrides.draft, k_drafter_quant_names);
     apply_env_named("SEPPIA_DRAFTER_QUANT", base.overrides.draft, k_drafter_quant_names);
-    apply_env_enum("SEPPIA_KV", base.overrides.kv, kv::parse, "unknown KV format");
+    if (const std::string v = env::str("SEPPIA_KV"); !v.empty()) {
+        base.overrides.kv = parse_kv_format("SEPPIA_KV", v, v);
+    }
     if (const std::string v = env::str("SEPPIA_VISION_QUANT"); !v.empty()) {
         const auto parsed = mem::parse_vision(parse::ascii_lower(parse::trim_ascii(v)));
         if (!parsed.has_value()) {
@@ -796,6 +806,10 @@ void validate_options(const Options& options) {
         if (!reclaim_seen.insert(card).second) {
             throw std::invalid_argument("--plan-reclaim contains duplicate card index");
         }
+    }
+    if (options.overrides.kv.has_value() && !kv::is_supported_format(*options.overrides.kv)) {
+        throw std::invalid_argument("unsupported KV format (supported: " +
+                                    std::string(kv::k_supported_format_list) + ")");
     }
     if (options.kv_resident_mode == gpu::KvResidentMode::fixed) {
         if (options.kv_resident_tokens <= 0) {
@@ -1151,7 +1165,7 @@ mem::PlanRequest make_plan_request(const ResolvedOptions& resolved, bool has_dra
     req.is_max_batch_explicit = resolved.options.max_batch_slots > 0;
     req.max_batch_slots =
         req.is_max_batch_explicit ? resolved.options.max_batch_slots : 64;
-    req.max_decode_m = has_drafter ? 8 : 1;
+    req.max_decode_m = has_drafter ? mem::default_warm_graph_profile(true).max_decode_m : 1;
     req.kv_format = resolved.profile.precision.kv;
     req.is_kv_format_explicit = resolved.options.overrides.kv.has_value();
     req.kv_grow = resolved.options.kv_grow;
@@ -1535,13 +1549,20 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
     } else if (!settings.weight_format_explicit) {
         settings.weight_format = preferred;
     }
-    auto request = [&](bool with_drafter) {
+    auto request = [&](bool with_drafter, const mem::ModelFootprint& fp) {
         auto req = make_plan_request(resolved, with_drafter);
         req.vram_budget_bytes = mem::effective_vram_budget(primary, req);
         req.kv_grow = req.kv_grow && hardware.vmm_supported;
         req.pressures = hardware.pressures;
         req.preferred_prefill_tokens = resolved.profile.prefill_chunk_tokens;
         if (!family) throw std::invalid_argument("missing runtime geometry");
+        const int resolved_max_decode_m =
+            fp.warm_graphs.max_decode_m > 0
+                ? fp.warm_graphs.max_decode_m
+                : (family->caps.max_verify_nodes > 0
+                       ? family->caps.max_verify_nodes
+                       : mem::default_warm_graph_profile(with_drafter).max_decode_m);
+        req.max_decode_m = with_drafter ? std::max(1, resolved_max_decode_m) : 1;
         const auto& batch = family->caps.batch;
         mem::PoolLimitsInput lim_in{
             .max_slots = batch.max_slots,
@@ -1555,6 +1576,8 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
             .hybrid_max_decode_rows = moe::k_spill_max_decode_rows,
             .auto_expand_slots = resolved.options.max_batch_slots == 0,
+            .max_decode_m = resolved_max_decode_m,
+            .min_verify_rows = fp.min_verify_rows,
         };
         if (enable_spec && with_drafter && batch.max_spec_verify_rows > 0) {
             const bool has_suffix =
@@ -1564,7 +1587,7 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
                 choice.kind, has_suffix, family->caps.max_dflash2_cascade_passes);
             if (choice.kind != spec::Kind::suffix) {
                 lim_in.max_neural_slots =
-                    mtp ? spec::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
+                    mtp ? spec::k_mtp_max_neural_slots : fp.drafter.max_neural_slots;
                 lim_in.use_drafter_placement_neural_cap = true;
             }
             if (has_suffix) {
@@ -1575,7 +1598,7 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
         return req;
     };
     mem::MemoryPlan& plan = out.plan;
-    const auto req = request(out.has_drafter());
+    const auto req = request(out.has_drafter(), out.footprint);
     int block_size = 0;
     if (dflash) {
         const spec::dflash2::Config& config =
@@ -1595,7 +1618,8 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
     }
     if (!plan.is_feasible && out.has_drafter() && !out.drafter_required) {
         auto footprint = measure(false);
-        auto retry = mem::plan(hardware.devices, hardware.host, footprint, request(false));
+        auto retry =
+            mem::plan(hardware.devices, hardware.host, footprint, request(false, footprint));
         if (retry.is_feasible) {
             plan = std::move(retry);
             out.drafter_dropped_for_vram =
